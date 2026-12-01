@@ -227,9 +227,17 @@ public actor RelayPool {
         relays.values.filter { $0.state == .connected }
     }
     
-    /// Healthy relays (connected with good health score)
+    /// Healthy relays (connected with good health score).
+    ///
+    /// Advisory: use it to prefer relays when there is a choice. Publishing
+    /// does not consult it — see ``publish(_:)``.
     public var healthyRelays: [Relay] {
         connectedRelays.filter { $0.healthScore >= configuration.minHealthScore }
+    }
+
+    /// Connected relays that accept writes.
+    private var writableRelays: [Relay] {
+        connectedRelays.filter { $0.metadata?.write ?? true }
     }
     
     // MARK: - Initialization
@@ -492,24 +500,31 @@ public actor RelayPool {
     
     // MARK: - Event Publishing
     
-    /// Publishes an event to all writable relays
+    /// Publishes an event to every connected relay that accepts writes.
+    ///
+    /// A relay's health score does not decide whether it is published to.
+    /// Request/response traffic such as NIP-46 and NIP-47 only works if the
+    /// event reaches the relay the other party is listening on, and a relay
+    /// that turned down or failed to acknowledge earlier events is still the
+    /// only route to whoever listens there. Relays also answer `OK false` for
+    /// reasons that say nothing about the next event — `mute:` when nobody
+    /// was subscribed to an ephemeral kind, `rate-limited:`,
+    /// `auth-required:` — so skipping a relay on its record would silently
+    /// drop traffic.
+    ///
     /// - Parameter event: The event to publish
     /// - Returns: Results from each relay
     public func publish(_ event: NostrEvent) async -> [PublishResult] {
-        var writableRelays = healthyRelays.filter { relay in
-            relay.metadata?.write ?? true
-        }
+        var targets = writableRelays
 
-        // If no healthy relays, attempt to reconnect before giving up
-        if writableRelays.isEmpty {
+        // If nothing is connected, attempt to reconnect before giving up
+        if targets.isEmpty {
             await connectAll()
-            writableRelays = healthyRelays.filter { relay in
-                relay.metadata?.write ?? true
-            }
+            targets = writableRelays
         }
 
         return await withTaskGroup(of: PublishResult.self) { group in
-            for relay in writableRelays {
+            for relay in targets {
                 group.addTask {
                     await self.publishToRelay(event, relay: relay)
                 }
@@ -692,11 +707,38 @@ public actor RelayPool {
                 $0.stats.averageResponseTime =
                     ($0.stats.averageResponseTime + responseTime) / 2
             }
-        } else {
-            await updateHealthScore(for: relay.url, eventType: .publishFailure)
+        }
+
+        // Score the outcome here, and only here, so every publish moves the
+        // relay's health exactly once — up as well as down.
+        if let healthEvent = Self.healthEvent(for: result) {
+            await updateHealthScore(for: relay.url, eventType: healthEvent)
         }
 
         return result
+    }
+
+    /// The effect a publish outcome has on the relay's health score.
+    private static func healthEvent(for result: PublishResult) -> HealthEvent? {
+        if result.success {
+            return .publishSuccess
+        }
+
+        guard let error = result.error as? RelayError else {
+            return .publishFailure
+        }
+
+        switch error {
+        case .eventRejected:
+            // The relay answered, and said no to this event.
+            return .eventRejected
+        case .notConnected:
+            // The relay was disconnected or removed while the publish was in
+            // flight — our doing, not a failing of the relay.
+            return nil
+        case .timeout, .connectionFailed:
+            return .publishFailure
+        }
     }
     
     private func monitorRelay(url: String) async {
@@ -734,9 +776,12 @@ public actor RelayPool {
                         error: accepted ? nil : RelayError.eventRejected(reason: okMessage)
                     ))
                 }
+                // Health is scored by `publishToRelay`, which owns the
+                // outcome. An `OK` nobody is waiting on — the answer to an
+                // AUTH event, or one that arrived after its timeout — is not
+                // a publish result and must not count against the relay.
                 if !accepted {
                     poolLogger.warning("Event rejected by \(url): \(okMessage ?? "No reason")")
-                    await updateHealthScore(for: url, eventType: .eventRejected)
                 }
             case .closed(let subscriptionId, let closedMessage):
                 poolLogger.info("Subscription \(subscriptionId) closed by \(url): \(closedMessage ?? "No reason")")
@@ -859,6 +904,10 @@ public actor RelayPool {
     /// flaky relays below `configuration.minHealthScore` quickly while
     /// transient blips recover within a few successful operations. The score
     /// is clamped to `[0, 1]` on each update.
+    ///
+    /// The score is advisory. It feeds ``healthyRelays`` and the delegate
+    /// callback; it never takes a connected relay out of ``publish(_:)``,
+    /// because a relay that is skipped can never earn its score back.
     ///
     /// | Event                | Impact |
     /// |----------------------|--------|

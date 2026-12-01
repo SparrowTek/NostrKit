@@ -275,4 +275,112 @@ struct RelayPoolResilienceTests {
         })
         #expect(await connection.hasAuthenticator)
     }
+
+    // MARK: - Publishing and Health
+
+    /// Publishes `event` through `pool` and has the relay answer it.
+    ///
+    /// - Returns: The pool's results, or `nil` if the event never reached
+    ///   the relay.
+    private func publish(
+        _ event: NostrEvent,
+        through pool: NostrKit.RelayPool,
+        to connection: ScriptedRelayConnection,
+        answering accepted: Bool,
+        message: String? = nil
+    ) async -> [NostrKit.RelayPool.PublishResult]? {
+        let alreadyPublished = await connection.publishedEvents.count
+        async let results = pool.publish(event)
+
+        let reachedRelay = await eventually {
+            await connection.publishedEvents.count == alreadyPublished + 1
+        }
+        guard reachedRelay else {
+            _ = await results
+            return nil
+        }
+
+        await connection.emit(.ok(eventId: event.id, accepted: accepted, message: message))
+        return await results
+    }
+
+    private func signedEvent(_ content: String, keyPair: KeyPair) throws -> NostrEvent {
+        try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 24133, content: content))
+    }
+
+    @Test("a relay that keeps rejecting events is still published to")
+    func publishContinuesAfterRejections() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        let keyPair = try KeyPair.generate()
+
+        // Enough rejections to sink the health score under the "healthy"
+        // line. `mute:` is routine for ephemeral kinds such as NIP-46 and
+        // NIP-47 traffic: nobody was subscribed when the event arrived.
+        for attempt in 1...12 {
+            let event = try signedEvent("rejected \(attempt)", keyPair: keyPair)
+            let results = await publish(
+                event,
+                through: pool,
+                to: connection,
+                answering: false,
+                message: "mute: no one was listening to your ephemeral event"
+            )
+            #expect(results?.map(\.success) == [false], "publish \(attempt) never reached the relay")
+        }
+        #expect(await pool.healthyRelays.isEmpty)
+
+        // The relay is connected, and it is the only way to reach whoever
+        // listens there: the next event must still go out.
+        let event = try signedEvent("accepted", keyPair: keyPair)
+        let results = await publish(event, through: pool, to: connection, answering: true)
+        #expect(results?.map(\.success) == [true])
+    }
+
+    @Test("each publish outcome moves the health score once, and successes earn it back")
+    func healthScoreFollowsPublishOutcomes() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        let keyPair = try KeyPair.generate()
+
+        _ = await publish(
+            try signedEvent("rejected", keyPair: keyPair),
+            through: pool,
+            to: connection,
+            answering: false,
+            message: "rate-limited: slow down"
+        )
+        let afterRejection = try #require(await pool.getRelay(relayURL)?.healthScore)
+        #expect(abs(afterRejection - 0.95) < 0.000_1, "one rejection should cost 0.05, score is \(afterRejection)")
+
+        _ = await publish(try signedEvent("accepted", keyPair: keyPair), through: pool, to: connection, answering: true)
+        let afterSuccess = try #require(await pool.getRelay(relayURL)?.healthScore)
+        #expect(afterSuccess > afterRejection)
+    }
+
+    @Test("an OK that answers no pending publish leaves the health score alone")
+    func unsolicitedOKDoesNotAffectHealth() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        let keyPair = try KeyPair.generate()
+
+        // What the relay's answer to a NIP-42 AUTH event looks like from the
+        // pool's side: an OK for an id it never published.
+        let unknownID = String(repeating: "ab", count: 32)
+        for _ in 0..<3 {
+            await connection.emit(.ok(eventId: unknownID, accepted: false, message: "restricted: not allowed"))
+        }
+
+        // Messages are handled in order, so once this publish has been
+        // answered the three OKs before it have been too.
+        let results = await publish(try signedEvent("accepted", keyPair: keyPair), through: pool, to: connection, answering: true)
+        #expect(results?.map(\.success) == [true])
+        #expect(await pool.getRelay(relayURL)?.healthScore == 1.0)
+    }
 }

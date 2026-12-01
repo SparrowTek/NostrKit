@@ -111,8 +111,8 @@ public enum RelayServiceError: Error, Sendable {
 /// let relay = RelayService(url: "wss://relay.damus.io")
 /// 
 /// // Set up authentication if needed
-/// relay.authenticator = { challenge in
-///     return try await AuthResponse.create(for: challenge, using: keyPair)
+/// await relay.setAuthenticator { challenge in
+///     try CoreNostr.authenticate(challenge: challenge, keyPair: keyPair)
 /// }
 /// 
 /// // Connect to relay
@@ -180,6 +180,11 @@ public actor RelayService {
     /// Current authentication status
     private var authStatus: AuthenticationStatus = .notAuthenticated
 
+    /// Id of the AUTH event most recently sent on this connection, until the
+    /// relay's `OK` for it arrives. NIP-42 has relays answer an `AUTH` like
+    /// an `EVENT`, and only that answer says whether we are authenticated.
+    private var pendingAuthEventID: EventID?
+
     /// Authentication handler for NIP-42
     public var authenticator: ((AuthChallenge) async throws -> AuthResponse)?
 
@@ -192,24 +197,28 @@ public actor RelayService {
         authenticator = handler
     }
 
-    /// Continuation for the message stream. `disconnect()` finishes it (so
-    /// consumers see the for-await terminate and can react to the drop), and
-    /// `connect()` rebuilds it together with `_messages` so a reconnect can
-    /// start delivering messages on a fresh stream. Callers must therefore
-    /// re-read `messages` after each `connect()` — the previous stream is
-    /// terminal once `disconnect()` ran.
+    /// Continuation for the current connection's message stream, or `nil`
+    /// once that connection has ended.
+    ///
+    /// However a connection ends — ``disconnect()``, a socket error, the
+    /// relay hanging up, a failed keepalive — the stream is finished (so
+    /// consumers see their for-await terminate and can react to the drop)
+    /// and this is cleared. `nil` is what tells the next ``connect()`` to
+    /// build a new stream; a finished continuation left in place would hand
+    /// every later connection a stream that can never deliver.
     private var messageContinuation: AsyncStream<RelayMessage>.Continuation?
 
     /// Backing storage for the public ``messages`` stream. Reassigned each
-    /// time ``connect()`` builds a new stream after a prior disconnect.
+    /// time ``connect()`` builds a new stream after a connection ended.
     private var _messages: AsyncStream<RelayMessage>
 
     /// Stream of incoming relay messages.
     ///
-    /// Each call to ``connect()`` produces a fresh stream once the previous
-    /// connection has been torn down via ``disconnect()``. Re-read this
-    /// property after reconnecting; the prior stream is finished and no new
-    /// values will arrive on it.
+    /// A stream lives exactly as long as one connection: it finishes when the
+    /// connection ends, for whatever reason, and the next successful
+    /// ``connect()`` starts a new one. Re-read this property after
+    /// reconnecting; the prior stream is finished and no new values will
+    /// arrive on it.
     public var messages: AsyncStream<RelayMessage> {
         _messages
     }
@@ -247,11 +256,18 @@ public actor RelayService {
         self.connectTimeout = connectTimeout
         self.pingInterval = pingInterval
 
-        var continuation: AsyncStream<RelayMessage>.Continuation!
-        self._messages = AsyncStream(bufferingPolicy: .bufferingNewest(bufferSize)) { cont in
-            continuation = cont
-        }
+        // The first connection delivers on this stream, so `messages` can be
+        // read before `connect()` is called.
+        let (messages, continuation) = Self.makeMessageStream(bufferSize: bufferSize)
+        self._messages = messages
         self.messageContinuation = continuation
+    }
+
+    /// Builds the stream one connection's relay messages are delivered on.
+    private static func makeMessageStream(
+        bufferSize: Int
+    ) -> (stream: AsyncStream<RelayMessage>, continuation: AsyncStream<RelayMessage>.Continuation) {
+        AsyncStream.makeStream(of: RelayMessage.self, bufferingPolicy: .bufferingNewest(bufferSize))
     }
     
     // MARK: - Connection Management
@@ -297,25 +313,23 @@ public actor RelayService {
             throw error
         }
 
-        // If a previous `disconnect()` finished the message stream, rebuild
-        // both `_messages` and `messageContinuation` so this connection has
-        // a fresh, live stream. Without this, a successful reconnect would
-        // never deliver messages — the continuation is nil and the stream
-        // has already terminated.
+        // Every connection delivers on its own stream. The previous one was
+        // finished and its continuation cleared when that connection ended
+        // (see `endConnection()`), so build a fresh pair here. Only the very
+        // first connection finds a live continuation — the one from `init`.
         if messageContinuation == nil {
-            var continuation: AsyncStream<RelayMessage>.Continuation!
-            self._messages = AsyncStream(bufferingPolicy: .bufferingNewest(bufferSize)) { cont in
-                continuation = cont
-            }
-            self.messageContinuation = continuation
+            let (messages, continuation) = Self.makeMessageStream(bufferSize: bufferSize)
+            _messages = messages
+            messageContinuation = continuation
         }
 
-        self.stream = socketStream
+        stream = socketStream
 
-        // Start listening for messages — store the handle so `disconnect()`
-        // can cancel it rather than leaking the task.
+        // The listener is bound to this socket rather than to whatever
+        // `stream` holds later, so it can tell when it has been superseded.
+        // The handle is kept so `disconnect()` can cancel it.
         listenerTask = Task { [weak self] in
-            await self?.listenForMessages()
+            await self?.listen(on: socketStream)
         }
 
         startKeepalive()
@@ -416,19 +430,46 @@ public actor RelayService {
         try? await stream.cancel()
     }
 
-    /// Disconnects from the relay
+    /// Disconnects from the relay.
+    ///
+    /// The current ``messages`` stream finishes; a later ``connect()``
+    /// delivers on a new one.
     public func disconnect() async {
-        keepaliveTask?.cancel()
-        keepaliveTask = nil
         listenerTask?.cancel()
         listenerTask = nil
-        if let stream = stream {
-            try? await stream.cancel()
-            self.stream = nil
-        }
+
+        // Reset state before the suspension below. The actor is reentrant, so
+        // a `connect()` can run while the socket is closing; it has to find a
+        // cleanly disconnected service, not one that is half torn down.
+        let socket = stream
+        endConnection()
+        try? await socket?.cancel()
+    }
+
+    /// Clears everything that belongs to the current connection.
+    ///
+    /// Finishing the stream is how consumers learn the connection is gone.
+    /// Clearing the continuation is what makes the next ``connect()`` build
+    /// a new stream instead of reusing this finished one.
+    private func endConnection() {
+        stream = nil
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
         messageContinuation?.finish()
         messageContinuation = nil
+        pendingAuthEventID = nil
         authStatus = .notAuthenticated
+    }
+
+    /// Ends the connection `socket` belonged to after it closed underneath
+    /// us: a socket error, the relay hanging up, or a failed keepalive.
+    ///
+    /// Does nothing if that socket was already torn down or replaced, so a
+    /// listener that outlives its connection can never end its successor.
+    private func connectionDidEnd(_ socket: SocketStream) {
+        guard stream === socket else { return }
+        listenerTask = nil
+        endConnection()
     }
     
     // MARK: - Message Sending
@@ -459,12 +500,41 @@ public actor RelayService {
         try await sendMessage(message)
     }
     
-    /// Sends an authentication response
-    /// - Parameter event: The auth event (kind 22242)
-    /// - Throws: RelayServiceError if not connected or encoding fails
+    /// Sends an authentication response: `["AUTH", <signed-event>]` (NIP-42).
+    ///
+    /// The relay answers with an `OK` for the event's id, as it would for an
+    /// `EVENT`. ``authenticationStatus`` is `.authenticating` until that
+    /// answer arrives and only then becomes `.authenticated` or `.failed`.
+    ///
+    /// - Parameter event: The signed auth event (kind 22242)
+    /// - Throws: RelayServiceError if not connected, or if encoding or
+    ///   sending fails
     public func sendAuth(_ event: NostrEvent) async throws {
-        let message = ClientMessage.event(event)
-        try await sendMessage(message)
+        guard let stream = stream else {
+            throw RelayServiceError.notConnected
+        }
+
+        let frame: String
+        do {
+            frame = try event.authFrame()
+        } catch {
+            throw RelayServiceError.encodingFailed(error)
+        }
+
+        pendingAuthEventID = event.id
+        authStatus = .authenticating
+
+        do {
+            try await stream.send(.string(frame))
+        } catch {
+            // Leave a newer attempt, or a connection that ended while this
+            // send was in flight, alone.
+            if pendingAuthEventID == event.id {
+                pendingAuthEventID = nil
+                authStatus = .failed(reason: error.localizedDescription)
+            }
+            throw RelayServiceError.connectionFailed(error)
+        }
     }
     
     // MARK: - Private Methods
@@ -482,43 +552,51 @@ public actor RelayService {
         }
     }
     
-    private func listenForMessages() async {
-        guard let stream = stream else { return }
-        
+    /// Reads frames from `socket` until it closes, then ends the connection
+    /// that socket belonged to.
+    private func listen(on socket: SocketStream) async {
         do {
-            for try await message in stream {
-                await handleWebSocketMessage(message)
+            for try await message in socket {
+                // `disconnect()` or a newer connection has taken over; frames
+                // still buffered on this socket belong to no one.
+                guard stream === socket else { return }
+                await handleWebSocketMessage(message, from: socket)
             }
         } catch {
             relayLogger.warning("WebSocket error on \(url): \(error)")
-            messageContinuation?.finish()
         }
-        
-        // Connection closed
-        self.stream = nil
-        messageContinuation?.finish()
+
+        connectionDidEnd(socket)
     }
-    
-    private func handleWebSocketMessage(_ message: URLSessionWebSocketTask.Message) async {
+
+    private func handleWebSocketMessage(_ message: URLSessionWebSocketTask.Message, from socket: SocketStream) async {
         switch message {
         case .string(let text):
+            let relayMessage: RelayMessage
             do {
-                let relayMessage = try RelayMessage.decode(from: text)
-                totalMessagesReceived += 1
-                
-                // Handle authentication challenges
-                if case .auth(let challenge) = relayMessage {
-                    await handleAuthChallenge(challenge)
-                }
-                
-                // Yield to stream - AsyncStream with bufferingNewest will drop old messages if buffer is full
-                let result = messageContinuation?.yield(relayMessage)
-                if case .dropped = result {
-                    droppedMessageCount += 1
-                }
-                
+                relayMessage = try RelayMessage.decode(from: text)
             } catch {
                 relayLogger.warning("Failed to decode message from \(url): \(error)")
+                return
+            }
+            totalMessagesReceived += 1
+
+            // The relay's verdict on an AUTH event we sent, if this is it.
+            if case .ok(let eventId, let accepted, let reason) = relayMessage {
+                resolveAuthentication(eventId: eventId, accepted: accepted, reason: reason)
+            }
+
+            // Yield to stream - AsyncStream with bufferingNewest will drop old messages if buffer is full
+            let result = messageContinuation?.yield(relayMessage)
+            if case .dropped = result {
+                droppedMessageCount += 1
+            }
+
+            // Answered last: the authenticator can suspend for a while (it may
+            // reach into the user's key store), and nothing after it should
+            // act on a connection that might be gone by then.
+            if case .auth(let challenge) = relayMessage {
+                await handleAuthChallenge(challenge, on: socket)
             }
 
         case .data(let data):
@@ -528,25 +606,68 @@ public actor RelayService {
             relayLogger.debug("Received unknown message type from \(url)")
         }
     }
-    
-    private func handleAuthChallenge(_ challenge: String) async {
+
+    /// Answers a NIP-42 challenge the relay sent on `socket`.
+    private func handleAuthChallenge(_ challenge: String, on socket: SocketStream) async {
+        let authChallenge = AuthChallenge(challenge: challenge, relayURL: url)
+
         guard let authenticator = authenticator else {
             relayLogger.warning("Received auth challenge from \(url) but no authenticator set")
-            authStatus = .authenticationRequired(challenge: AuthChallenge(challenge: challenge, relayURL: url))
+            authStatus = .authenticationRequired(challenge: authChallenge)
             return
         }
 
         authStatus = .authenticating
 
+        let authResponse: AuthResponse
         do {
-            let authChallenge = AuthChallenge(challenge: challenge, relayURL: url)
-            let authResponse = try await authenticator(authChallenge)
-            try await sendAuth(authResponse.event)
-            authStatus = .authenticated(since: Date())
+            authResponse = try await authenticator(authChallenge)
         } catch {
             relayLogger.error("Authentication failed for \(url)", error: error)
-            authStatus = .failed(reason: error.localizedDescription)
+            if stream === socket {
+                authStatus = .failed(reason: error.localizedDescription)
+            }
+            return
         }
+
+        // A challenge is only good on the connection that issued it.
+        guard stream === socket else { return }
+
+        do {
+            try await sendAuth(authResponse.event)
+        } catch {
+            relayLogger.error("Authentication failed for \(url)", error: error)
+        }
+    }
+
+    /// Applies the relay's `OK` for the AUTH event we sent, if `eventId` is it.
+    private func resolveAuthentication(eventId: EventID, accepted: Bool, reason: String?) {
+        guard let pendingAuthEventID, pendingAuthEventID == eventId else { return }
+        self.pendingAuthEventID = nil
+
+        if accepted {
+            authStatus = .authenticated(since: Date())
+        } else {
+            let reason = reason ?? "The relay rejected the authentication event"
+            relayLogger.warning("Authentication rejected by \(url): \(reason)")
+            authStatus = .failed(reason: reason)
+        }
+    }
+}
+
+// MARK: - NIP-42 AUTH Message
+
+private extension NostrEvent {
+    /// This event as a NIP-42 client message: `["AUTH", <signed-event-json>]`.
+    ///
+    /// CoreNostr's `ClientMessage` covers `EVENT`, `REQ` and `CLOSE`; `AUTH`
+    /// is assembled here. An auth event sent as an `EVENT` authenticates
+    /// nothing — relays never treat kind 22242 as a publishable event.
+    func authFrame() throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let eventJSON = String(decoding: try encoder.encode(self), as: UTF8.self)
+        return #"["AUTH",\#(eventJSON)]"#
     }
 }
 

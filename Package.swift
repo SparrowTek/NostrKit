@@ -21,7 +21,7 @@ let package = Package(
             targets: ["NostrKit"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/SparrowTek/CoreNostr.git", from: "3.0.0"),
+        .package(url: "https://github.com/SparrowTek/CoreNostr.git", from: "3.0.3"),
 //        .package(path: "../CoreNostr"),
     ],
     targets: [
