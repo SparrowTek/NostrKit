@@ -6,9 +6,12 @@ import CoreNostr
 /// SubscriptionManager provides high-level subscription management with features like:
 /// - Automatic subscription renewal
 /// - Result caching and deduplication
-/// - Subscription merging for efficiency
 /// - EOSE tracking for data loading
-/// - Automatic cleanup of inactive subscriptions
+/// - Automatic cleanup of subscriptions nobody reads any more
+///
+/// Every subscription is its own request to the relays and receives every
+/// event that matches its filters, whatever other subscriptions have
+/// received.
 ///
 /// ## Example
 /// ```swift
@@ -30,7 +33,12 @@ public actor SubscriptionManager {
     // MARK: - Types
     
     /// A managed subscription with additional features
-    public struct ManagedSubscription {
+    ///
+    /// A value of this type is a snapshot: ``lastActivity``, ``isEOSE`` and
+    /// ``eventCount`` are as they were when it was handed out. Ask the
+    /// manager again, with ``SubscriptionManager/subscription(id:)``, for
+    /// how they stand now.
+    public struct ManagedSubscription: Sendable {
         /// Unique subscription ID
         public let id: String
         
@@ -70,16 +78,23 @@ public actor SubscriptionManager {
         /// Whether to cache received events
         public let cacheResults: Bool
         
-        /// Whether to deduplicate events across subscriptions
+        /// Whether an event the subscription has already delivered is dropped
+        /// when a relay sends it again, as relays do with their stored events
+        /// when a subscription is renewed.
         public let deduplicate: Bool
         
-        /// Timeout for considering subscription inactive
+        /// How long a subscription that does not renew itself may go without
+        /// an event before it is closed, in seconds.
+        ///
+        /// A subscription with ``autoRenew`` is meant to stay open however
+        /// quiet it is, and is never closed for this.
         public let inactivityTimeout: TimeInterval
         
         /// Whether to automatically close after EOSE
         public let closeAfterEOSE: Bool
         
-        /// Maximum number of events to buffer
+        /// Maximum number of events to buffer for a consumer that has fallen
+        /// behind. Beyond it, the oldest are dropped.
         public let maxBufferSize: Int
         
         /// Priority for subscription ordering
@@ -153,11 +168,27 @@ public actor SubscriptionManager {
     
     // MARK: - Properties
     
+    /// A subscription, and what the manager keeps about it for itself.
+    private struct Entry {
+        var managed: ManagedSubscription
+        
+        /// Identifies the task that feeds the subscription. Renewing puts a
+        /// new pool subscription underneath; the task that was reading the
+        /// old one finds it is not this any more, and leaves everything
+        /// alone.
+        var feed = UUID()
+        
+        /// The events already handed to the consumer.
+        var delivered = RecentEventIDs()
+        
+        /// Whether the subscription is ending because its stored events are
+        /// in, and only has what is still on its way left to deliver.
+        var isFinishing = false
+    }
+    
     private let relayPool: RelayPool
     private let cache: EventCache?
-    private var subscriptions: [String: ManagedSubscription] = [:]
-    private var mergedSubscriptions: [String: Set<String>] = [:] // merged ID -> original IDs
-    private var seenEventIds: Set<String> = []
+    private var subscriptions: [String: Entry] = [:]
     private var stats = ManagerStats()
     private var cleanupTask: Task<Void, Never>?
     
@@ -170,11 +201,6 @@ public actor SubscriptionManager {
     public init(relayPool: RelayPool, cache: EventCache? = nil) {
         self.relayPool = relayPool
         self.cache = cache
-        
-        // Start cleanup task
-        Task {
-            await startCleanupTask()
-        }
     }
     
     deinit {
@@ -184,10 +210,16 @@ public actor SubscriptionManager {
     // MARK: - Subscription Management
     
     /// Creates a managed subscription
+    ///
+    /// The subscription is closed when it is asked to be, when its stored
+    /// events are in if `options` say so, and when the task reading its
+    /// events is cancelled.
+    ///
     /// - Parameters:
     ///   - filters: Filters for the subscription
     ///   - options: Subscription options
-    ///   - id: Optional subscription ID
+    ///   - id: Optional subscription ID. A subscription that already has it
+    ///     is closed and replaced.
     /// - Returns: A managed subscription
     public func subscribe(
         filters: [Filter],
@@ -195,13 +227,7 @@ public actor SubscriptionManager {
         id: String? = nil
     ) async throws -> ManagedSubscription {
         let subscriptionId = id ?? UUID().uuidString
-        
-        // Check for mergeable subscriptions
-        if options.deduplicate {
-            if let merged = findMergeableSubscription(for: filters) {
-                return try await mergeIntoExisting(merged, filters: filters, id: subscriptionId)
-            }
-        }
+        await closeSubscription(subscriptionId)
         
         // Create new pool subscription
         let poolSubscription = try await relayPool.subscribe(
@@ -209,11 +235,17 @@ public actor SubscriptionManager {
             id: subscriptionId
         )
         
-        // Create event stream. AsyncStream runs the closure synchronously during
-        // init, so the IUO is guaranteed to be assigned before the next line.
-        var continuation: AsyncStream<NostrEvent>.Continuation!
-        let events = AsyncStream<NostrEvent> { cont in
-            continuation = cont
+        // Create event stream
+        let (events, continuation) = AsyncStream.makeStream(
+            of: NostrEvent.self,
+            bufferingPolicy: .bufferingNewest(max(1, options.maxBufferSize))
+        )
+        // Nobody is reading any more: a view went away, a task was
+        // cancelled. Left open, the subscription would go on receiving for
+        // no one.
+        continuation.onTermination = { [weak self] termination in
+            guard case .cancelled = termination else { return }
+            Task { await self?.closeSubscription(subscriptionId) }
         }
 
         let managed = ManagedSubscription(
@@ -227,12 +259,9 @@ public actor SubscriptionManager {
             continuation: continuation
         )
         
-        subscriptions[subscriptionId] = managed
-        
-        // Start monitoring the subscription
-        Task {
-            await monitorSubscription(managed)
-        }
+        subscriptions[subscriptionId] = Entry(managed: managed)
+        startFeeding(subscriptionId)
+        startCleanupTaskIfNeeded()
         
         return managed
     }
@@ -280,28 +309,10 @@ public actor SubscriptionManager {
     /// Closes a subscription
     /// - Parameter id: Subscription ID to close
     public func closeSubscription(_ id: String) async {
-        guard let managed = subscriptions[id] else { return }
+        guard let entry = subscriptions.removeValue(forKey: id) else { return }
         
-        await relayPool.closeSubscription(id: managed.poolSubscription.id)
-        managed.continuation.finish()
-        subscriptions.removeValue(forKey: id)
-        
-        // Clean up merged subscriptions
-        for (mergedId, originalIds) in mergedSubscriptions {
-            if originalIds.contains(id) {
-                var updatedIds = originalIds
-                updatedIds.remove(id)
-                
-                if updatedIds.isEmpty {
-                    mergedSubscriptions.removeValue(forKey: mergedId)
-                    if subscriptions[mergedId] != nil {
-                        await closeSubscription(mergedId)
-                    }
-                } else {
-                    mergedSubscriptions[mergedId] = updatedIds
-                }
-            }
-        }
+        entry.managed.continuation.finish()
+        await relayPool.closeSubscription(id: entry.managed.poolSubscription.id)
     }
     
     /// Closes all subscriptions
@@ -312,37 +323,67 @@ public actor SubscriptionManager {
         }
     }
     
-    /// Renews a subscription
+    /// Renews a subscription: asks the relays for it afresh.
+    ///
+    /// Relays send their stored events again. With
+    /// ``SubscriptionOptions/deduplicate`` the ones already delivered are not
+    /// delivered a second time.
+    ///
     /// - Parameter id: Subscription ID to renew
     public func renewSubscription(_ id: String) async throws {
-        guard var managed = subscriptions[id] else {
+        guard var entry = subscriptions[id] else {
             throw NostrError.notFound(resource: "Subscription with ID \(id)")
         }
         
+        // From here on whatever was feeding the subscription is out of date,
+        // and the end of the old pool subscription is not the end of this
+        // one.
+        let feed = UUID()
+        entry.feed = feed
+        entry.isFinishing = false
+        subscriptions[id] = entry
+        
         // Close old pool subscription
-        await relayPool.closeSubscription(id: managed.poolSubscription.id)
+        await relayPool.closeSubscription(id: entry.managed.poolSubscription.id)
         
         // Create new pool subscription
-        let newPoolSubscription = try await relayPool.subscribe(
-            filters: managed.filters,
-            id: id
-        )
+        let newPoolSubscription: PoolSubscription
+        do {
+            newPoolSubscription = try await relayPool.subscribe(
+                filters: entry.managed.filters,
+                id: id
+            )
+        } catch {
+            // Without relays to ask there is nothing left of it.
+            if subscriptions[id]?.feed == feed {
+                await closeSubscription(id)
+            }
+            throw error
+        }
+        
+        // Closed while the relays were being asked: close what was just
+        // opened. Renewed again by someone else: it is theirs now.
+        guard var current = subscriptions[id] else {
+            await relayPool.closeSubscription(id: newPoolSubscription.id)
+            return
+        }
+        guard current.feed == feed else { return }
         
         // Update managed subscription
-        managed = ManagedSubscription(
-            id: managed.id,
+        current.managed = ManagedSubscription(
+            id: current.managed.id,
             poolSubscription: newPoolSubscription,
-            filters: managed.filters,
-            options: managed.options,
-            createdAt: managed.createdAt,
+            filters: current.managed.filters,
+            options: current.managed.options,
+            createdAt: current.managed.createdAt,
             lastActivity: Date(),
             isEOSE: false,
-            eventCount: managed.eventCount,
-            events: managed.events,
-            continuation: managed.continuation
+            eventCount: current.managed.eventCount,
+            events: current.managed.events,
+            continuation: current.managed.continuation
         )
-        
-        subscriptions[id] = managed
+        subscriptions[id] = current
+        startFeeding(id)
     }
     
     // MARK: - Query Methods
@@ -350,9 +391,9 @@ public actor SubscriptionManager {
     /// Gets current statistics
     public func statistics() async -> Statistics {
         let activeCount = subscriptions.count
-        let totalEvents = subscriptions.values.reduce(0) { $0 + $1.eventCount }
+        let totalEvents = subscriptions.values.reduce(0) { $0 + $1.managed.eventCount }
         let avgEvents = activeCount > 0 ? Double(totalEvents) / Double(activeCount) : 0
-        let oldest = subscriptions.values.map { $0.createdAt }.min()
+        let oldest = subscriptions.values.map { $0.managed.createdAt }.min()
         
         return Statistics(
             activeSubscriptions: activeCount,
@@ -367,186 +408,117 @@ public actor SubscriptionManager {
     
     /// Gets active subscriptions
     public func activeSubscriptions() -> [ManagedSubscription] {
-        Array(subscriptions.values)
+        subscriptions.values.map(\.managed)
     }
     
     /// Gets subscription by ID
     public func subscription(id: String) -> ManagedSubscription? {
-        subscriptions[id]
+        subscriptions[id]?.managed
     }
     
     // MARK: - Private Methods
     
-    private func monitorSubscription(_ subscription: ManagedSubscription) async {
-        for await event in await subscription.poolSubscription.events {
-            await handleEvent(event, for: subscription)
+    /// Starts passing the events of a subscription's pool subscription on to
+    /// its consumer, and watching for the end of its stored events.
+    private func startFeeding(_ id: String) {
+        guard let entry = subscriptions[id] else { return }
+        let feed = entry.feed
+        let poolSubscription = entry.managed.poolSubscription
+        
+        Task { [weak self] in
+            for await event in await poolSubscription.events {
+                await self?.deliver(event, to: id, feed: feed)
+            }
+            await self?.feedEnded(for: id, feed: feed)
         }
         
-        // Subscription ended
-        if subscription.options.autoRenew {
-            try? await renewSubscription(subscription.id)
-        } else {
-            await closeSubscription(subscription.id)
+        // Not bounded by a timeout: a subscription made while offline has
+        // its first load whenever a relay comes up. The wait ends with the
+        // pool subscription, at the latest.
+        Task { [weak self] in
+            guard await poolSubscription.waitForStoredEvents() else { return }
+            await self?.storedEventsReceived(for: id, feed: feed)
         }
     }
     
-    private func handleEvent(_ event: NostrEvent, for subscription: ManagedSubscription) async {
-        // Update activity
-        if var managed = subscriptions[subscription.id] {
-            managed.lastActivity = Date()
-            managed.eventCount += 1
-            subscriptions[subscription.id] = managed
-        }
+    private func deliver(_ event: NostrEvent, to id: String, feed: UUID) async {
+        guard var entry = subscriptions[id], entry.feed == feed else { return }
         
+        // Update activity
+        entry.managed.lastActivity = Date()
+        entry.managed.eventCount += 1
         stats.totalEventsReceived += 1
         
         // Deduplicate if enabled
-        if subscription.options.deduplicate {
-            if seenEventIds.contains(event.id) {
-                stats.duplicatesFiltered += 1
-                return
-            }
-            seenEventIds.insert(event.id)
-            
-            // Keep seen events set from growing too large
-            if seenEventIds.count > 100_000 {
-                seenEventIds.removeAll()
-            }
+        let isNew = entry.delivered.insert(event.id) || !entry.managed.options.deduplicate
+        subscriptions[id] = entry
+        guard isNew else {
+            stats.duplicatesFiltered += 1
+            return
         }
         
         // Cache if enabled
-        if subscription.options.cacheResults, let cache = cache {
-            _ = try? await cache.store(event)
+        if entry.managed.options.cacheResults, let cache,
+           (try? await cache.store(event)) == true {
             stats.cachedEvents += 1
         }
         
         // Yield to subscription stream
-        subscription.continuation.yield(event)
+        entry.managed.continuation.yield(event)
+    }
+    
+    /// Every relay has sent what it had stored for a subscription.
+    private func storedEventsReceived(for id: String, feed: UUID) async {
+        guard var entry = subscriptions[id], entry.feed == feed else { return }
         
-        // Yield to any merged subscriptions
-        if let originalIds = mergedSubscriptions.first(where: { $0.key == subscription.id })?.value {
-            for originalId in originalIds {
-                if let original = subscriptions[originalId] {
-                    original.continuation.yield(event)
-                }
-            }
+        entry.managed.isEOSE = true
+        entry.isFinishing = entry.managed.options.closeAfterEOSE
+        subscriptions[id] = entry
+        
+        // Close if configured. Only the pool's side is closed here: that
+        // ends its stream once everything it delivered has been read, and
+        // the feed then ends ours. Ending ours now would cut off the events
+        // still on their way through.
+        if entry.isFinishing {
+            await relayPool.closeSubscription(id: entry.managed.poolSubscription.id)
         }
     }
     
-    private func findMergeableSubscription(for filters: [Filter]) -> ManagedSubscription? {
-        // Simple merging strategy: find subscriptions with similar filters
-        for subscription in subscriptions.values {
-            if canMerge(filters: filters, with: subscription.filters) {
-                return subscription
-            }
-        }
-        return nil
-    }
-    
-    private func canMerge(filters: [Filter], with existing: [Filter]) -> Bool {
-        // Simple merge check - can be made more sophisticated
-        // For now, only merge if they have the same kinds and no specific IDs
-        guard filters.count == 1 && existing.count == 1 else { return false }
+    /// The pool subscription underneath a subscription has ended.
+    private func feedEnded(for id: String, feed: UUID) async {
+        guard let entry = subscriptions[id], entry.feed == feed else { return }
         
-        let filter = filters[0]
-        let existingFilter = existing[0]
-        
-        // Don't merge if querying specific IDs
-        if filter.ids != nil || existingFilter.ids != nil { return false }
-        
-        // Check if kinds match
-        let kindsMatch = filter.kinds == existingFilter.kinds
-        
-        // Check if time ranges overlap significantly
-        let timeOverlap = timeRangesOverlap(filter, existingFilter)
-        
-        return kindsMatch && timeOverlap
-    }
-    
-    private func timeRangesOverlap(_ filter1: Filter, _ filter2: Filter) -> Bool {
-        // If either has no time constraints, they overlap
-        if (filter1.since == nil && filter1.until == nil) ||
-           (filter2.since == nil && filter2.until == nil) {
-            return true
-        }
-        
-        // Check for actual overlap
-        let start1 = filter1.since.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date.distantPast
-        let end1 = filter1.until.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date.distantFuture
-        let start2 = filter2.since.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date.distantPast
-        let end2 = filter2.until.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date.distantFuture
-        
-        return start1 <= end2 && start2 <= end1
-    }
-    
-    private func mergeIntoExisting(
-        _ existing: ManagedSubscription,
-        filters: [Filter],
-        id: String
-    ) async throws -> ManagedSubscription {
-        // Track the merge
-        if mergedSubscriptions[existing.id] == nil {
-            mergedSubscriptions[existing.id] = Set([existing.id])
-        }
-        mergedSubscriptions[existing.id]?.insert(id)
-        
-        stats.subscriptionsMerged += 1
-        
-        // Create a virtual subscription that shares the same pool subscription.
-        // AsyncStream's init closure runs synchronously, so the IUO is assigned
-        // before use.
-        var continuation: AsyncStream<NostrEvent>.Continuation!
-        let events = AsyncStream<NostrEvent> { cont in
-            continuation = cont
-        }
-
-        let merged = ManagedSubscription(
-            id: id,
-            poolSubscription: existing.poolSubscription,
-            filters: filters,
-            options: existing.options,
-            createdAt: Date(),
-            lastActivity: Date(),
-            events: events,
-            continuation: continuation
-        )
-        
-        subscriptions[id] = merged
-        
-        return merged
-    }
-    
-    private func startCleanupTask() {
-        cleanupTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000_000) // 1 minute
-                await performCleanup()
-            }
-        }
-    }
-    
-    private func performCleanup() async {
-        let now = Date()
-        var toClose: [String] = []
-        
-        for (id, subscription) in subscriptions {
-            // Check inactivity
-            let inactiveTime = now.timeIntervalSince(subscription.lastActivity)
-            if inactiveTime > subscription.options.inactivityTimeout {
-                toClose.append(id)
-                continue
-            }
-            
-            // Check EOSE closure
-            if subscription.options.closeAfterEOSE && subscription.isEOSE {
-                toClose.append(id)
-                continue
-            }
-        }
-        
-        // Close inactive subscriptions
-        for id in toClose {
+        if entry.managed.options.autoRenew && !entry.isFinishing {
+            // Closed from outside the manager. A subscription that renews
+            // itself is opened again.
+            try? await renewSubscription(id)
+        } else {
             await closeSubscription(id)
+        }
+    }
+    
+    private func startCleanupTaskIfNeeded() {
+        guard cleanupTask == nil else { return }
+        
+        cleanupTask = Task { [weak self] in
+            while (try? await Task.sleep(for: .seconds(60))) != nil {
+                guard let self else { return }
+                await self.performCleanup()
+            }
+        }
+    }
+    
+    /// Closes the subscriptions that were to end by themselves and have
+    /// gone quiet without doing so. Runs once a minute; `internal` so that
+    /// tests need not wait for it.
+    func performCleanup() async {
+        let now = Date()
+        let abandoned = subscriptions.values
+            .map(\.managed)
+            .filter { !$0.options.autoRenew && now.timeIntervalSince($0.lastActivity) > $0.options.inactivityTimeout }
+        
+        for subscription in abandoned {
+            await closeSubscription(subscription.id)
         }
     }
 }
@@ -560,15 +532,40 @@ private struct ManagerStats {
     var subscriptionsMerged: Int = 0
 }
 
+/// A memory of the event ids seen most recently, which forgets the oldest
+/// once it holds more than it is meant to.
+private struct RecentEventIDs {
+    private static let capacity = 10_000
+    
+    private var ids: Set<EventID> = []
+    private var order: [EventID] = []
+    
+    /// Remembers `id`.
+    /// - Returns: Whether it was not already remembered.
+    mutating func insert(_ id: EventID) -> Bool {
+        guard ids.insert(id).inserted else { return false }
+        order.append(id)
+        
+        // Forgotten a batch at a time, so that the cost of shifting the
+        // array is not paid on every event once the memory is full.
+        if order.count > Self.capacity + Self.capacity / 8 {
+            let overflow = order.count - Self.capacity
+            ids.subtract(order.prefix(overflow))
+            order.removeFirst(overflow)
+        }
+        return true
+    }
+}
+
 // MARK: - RelayPoolDelegate Extension
 
+/// The manager follows its subscriptions by itself and does not need to be
+/// the pool's delegate. An app that makes it the delegate anyway loses
+/// nothing by it.
 extension SubscriptionManager: RelayPoolDelegate {
     
     public func relayPool(_ pool: RelayPool, didConnectTo relay: String) async {
-        // Resubscribe active subscriptions on new relay connections
-        for subscription in subscriptions.values where subscription.options.autoRenew {
-            // The pool will handle resubscription internally
-        }
+        // The pool sends every open subscription to a relay that connects.
     }
     
     public func relayPool(_ pool: RelayPool, didDisconnectFrom relay: String) async {
@@ -580,16 +577,8 @@ extension SubscriptionManager: RelayPoolDelegate {
     }
     
     public func relayPool(_ pool: RelayPool, subscription: String, receivedEOSEFromAllRelays: Bool) async {
-        // Mark subscription as EOSE
-        if var managed = subscriptions[subscription] {
-            managed.isEOSE = true
-            subscriptions[subscription] = managed
-            
-            // Close if configured
-            if managed.options.closeAfterEOSE {
-                await closeSubscription(subscription)
-            }
-        }
+        guard receivedEOSEFromAllRelays, let entry = subscriptions[subscription] else { return }
+        await storedEventsReceived(for: subscription, feed: entry.feed)
     }
 }
 
@@ -598,6 +587,11 @@ extension SubscriptionManager: RelayPoolDelegate {
 extension SubscriptionManager {
     
     /// Creates a one-time query subscription that closes after EOSE
+    ///
+    /// Returns as soon as every relay has sent what it has, and after
+    /// `timeout` at the latest, with what arrived until then. The results
+    /// are stored in the cache, if the manager has one.
+    ///
     /// - Parameters:
     ///   - query: Query builder
     ///   - timeout: Maximum time to wait for results
@@ -606,23 +600,14 @@ extension SubscriptionManager {
         _ query: QueryBuilder,
         timeout: TimeInterval = 10
     ) async throws -> [NostrEvent] {
-        let subscription = try await subscribe(
-            query: query,
-            options: .oneTime
-        )
+        let events = try await relayPool.fetchEvents(matching: [query.build()], timeout: timeout)
+        stats.totalEventsReceived += events.count
         
-        var events: [NostrEvent] = []
-        
-        let timeoutTask = Task {
-            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-            await closeSubscription(subscription.id)
+        if let cache {
+            for event in events where (try? await cache.store(event)) == true {
+                stats.cachedEvents += 1
+            }
         }
-        
-        for await event in subscription.events {
-            events.append(event)
-        }
-        
-        timeoutTask.cancel()
         
         return events
     }

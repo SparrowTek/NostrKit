@@ -26,6 +26,8 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
     private var mockRelays: [URL: MockRelayService] = [:]
     private var activeSubscriptions: [String: MockSubscription] = [:]
     private var shouldFailPublish = false
+    private var publishesAreUnacknowledged = false
+    private var unusableRelays: Set<String> = []
     private var publishDelay: TimeInterval = 0.01
     private var responseFactory: (@Sendable (NostrEvent) -> NostrEvent?)?
     private(set) var publishedEvents: [NostrEvent] = []
@@ -47,6 +49,12 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
         shouldFailPublish = shouldFail
     }
     
+    /// Makes relays take events — responses included — without ever
+    /// acknowledging them, as a relay that is slow with its `OK` does.
+    func setPublishesUnacknowledged(_ unacknowledged: Bool) {
+        publishesAreUnacknowledged = unacknowledged
+    }
+
     func setPublishDelay(_ delay: TimeInterval) {
         publishDelay = delay
     }
@@ -56,10 +64,16 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
     }
     
     func addRelay(url: String) async throws {
-        guard let parsed = URL(string: url) else {
+        guard let parsed = URL(string: url), !unusableRelays.contains(url) else {
             throw NostrError.invalidURI(uri: url, reason: "Invalid mock relay URL")
         }
         try await addRelay(parsed)
+    }
+
+    /// Makes `addRelay(url:)` refuse `url`, as the pool refuses a relay it
+    /// cannot take.
+    func refuseRelay(_ url: String) {
+        unusableRelays.insert(url)
     }
     
     func addRelay(_ url: URL) async throws {
@@ -75,10 +89,33 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
             mockRelays.removeValue(forKey: url)
         }
     }
-    
+
+    func removeRelay(url: String) async {
+        guard let parsed = URL(string: url) else { return }
+        await removeRelay(parsed)
+    }
+
+    func publish(
+        _ event: NostrEvent,
+        until completion: NostrKit.RelayPool.PublishCompletion
+    ) async -> [NostrKit.RelayPool.PublishResult] {
+        await publish(event)
+    }
+
     var hasConnectedRelay: Bool {
         // Mocks eagerly connect in addRelay
         !mockRelays.isEmpty
+    }
+
+    var connectedRelayURLs: Set<String> {
+        Set(mockRelays.keys.map(\.absoluteString))
+    }
+
+    /// Whether an authenticator has been installed on the pool.
+    private(set) var hasAuthenticator = false
+
+    func setAuthenticator(_ handler: (@Sendable (AuthChallenge) async throws -> AuthResponse)?) async {
+        hasAuthenticator = handler != nil
     }
 
     func connectAll() async {
@@ -133,9 +170,9 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
                     results.append(
                         NostrKit.RelayPool.PublishResult(
                             relay: url.absoluteString,
-                            success: true,
-                            message: nil,
-                            error: nil
+                            success: !publishesAreUnacknowledged,
+                            message: publishesAreUnacknowledged ? "Timeout waiting for OK response" : nil,
+                            error: publishesAreUnacknowledged ? RelayError.timeout : nil
                         )
                     )
                 } catch {

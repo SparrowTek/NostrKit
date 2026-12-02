@@ -4,41 +4,104 @@ import CoreNostr
 /// Extensions to RelayPool for simplified subscription operations
 extension RelayPool {
     
-    /// Subscribes to events and collects them for a specified timeout
+    /// Fetches the events relays have stored that match `filters`.
+    ///
+    /// Every connected, readable relay is asked, and the call returns as soon
+    /// as each of them has sent what it has — usually well within a second —
+    /// or after `timeout` at the latest, with what arrived until then. The
+    /// subscription is closed either way, also when the calling task is
+    /// cancelled.
+    ///
+    /// Events come back deduplicated, in the order they arrived. Relays can
+    /// hold different versions of a replaceable event, such as a profile or
+    /// a relay list, so more than one may come back; the one with the
+    /// latest `createdAt` is current.
+    ///
     /// - Parameters:
     ///   - filters: The filters to apply
-    ///   - timeout: How long to wait for events
+    ///   - timeout: The longest to wait for the relays, in seconds
+    /// - Returns: The matching events
+    /// - Throws: `NostrError.notFound` if the pool has no relays, or
+    ///   `CancellationError` if the calling task was cancelled
+    public func fetchEvents(
+        matching filters: [Filter],
+        timeout: TimeInterval = 5
+    ) async throws -> [NostrEvent] {
+        try await fetchStoredEvents(matching: filters, timeout: timeout).events
+    }
+    
+    /// Fetches the events relays have stored that match `filters`, and says
+    /// whether that is all of them.
+    ///
+    /// - Returns: The events, and whether every relay that was asked got to
+    ///   the end of what it has. If not — a relay was too slow, or there was
+    ///   none to ask — the events are what arrived in time. That is enough
+    ///   to show, and not enough to conclude that something does not exist:
+    ///   whoever is about to replace a profile or a list needs to know the
+    ///   difference.
+    func fetchStoredEvents(
+        matching filters: [Filter],
+        timeout: TimeInterval = 5
+    ) async throws -> (events: [NostrEvent], isComplete: Bool) {
+        try await collectEvents(matching: filters) { subscription in
+            await subscription.waitForStoredEvents(timeout: timeout)
+        }
+    }
+    
+    /// Subscribes to events and collects them for a specified timeout
+    ///
+    /// This listens for the whole of `timeout`, which makes it right for
+    /// watching what happens over a while and slow for looking something up.
+    /// To get what relays already have, use
+    /// ``fetchEvents(matching:timeout:)``: it returns as soon as they have
+    /// answered.
+    ///
+    /// - Parameters:
+    ///   - filters: The filters to apply
+    ///   - timeout: How long to listen for events
     /// - Returns: Array of collected events
     public func subscribe(
         filters: [Filter],
         timeout: TimeInterval
     ) async throws -> [NostrEvent] {
-        let subscriptionId = UUID().uuidString
-        let subscription = try await subscribe(filters: filters, id: subscriptionId)
-
-        // Use an actor to safely collect events across concurrency domains
-        actor EventCollector {
-            private(set) var items: [NostrEvent] = []
-            func append(_ event: NostrEvent) { items.append(event) }
+        try await collectEvents(matching: filters) { _ in
+            (try? await Task.sleep(for: .wait(seconds: timeout))) != nil
+        }.events
+    }
+    
+    /// Subscribes, collects events until `isDone` returns, and closes the
+    /// subscription again.
+    ///
+    /// - Parameter isDone: Decides how long to collect for, and returns
+    ///   whether it ended because the collecting was complete. It has to
+    ///   return promptly when the calling task is cancelled, which is what
+    ///   lets the subscription be closed rather than left open on every
+    ///   relay.
+    private func collectEvents(
+        matching filters: [Filter],
+        until isDone: @Sendable (PoolSubscription) async -> Bool
+    ) async throws -> (events: [NostrEvent], isComplete: Bool) {
+        let subscription = try await subscribe(filters: filters)
+        let events = await subscription.events
+        // A task of its own, not this one's child: it ends when the stream
+        // does, and must not be cut short by a cancellation that still has
+        // delivered events to hand back.
+        let collecting = Task {
+            await events.reduce(into: [NostrEvent]()) { $0.append($1) }
         }
-        let collector = EventCollector()
-
-        // Create a task that collects events without sharing mutable state
-        let collectTask = Task { @Sendable in
-            for await event in await subscription.events {
-                await collector.append(event)
-            }
-        }
-
-        // Wait for timeout
-        try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-
-        // Close subscription and cancel collection
-        await closeSubscription(id: subscriptionId)
-        collectTask.cancel()
-
-        // Return the collected events
-        return await collector.items
+        
+        let isComplete = await isDone(subscription)
+        
+        // Closing ends the stream once everything delivered so far has been
+        // read, so nothing that arrived is lost. It is done from a task that
+        // cannot be cancelled: relays are told `CLOSE` even if the caller
+        // has stopped waiting.
+        let id = subscription.id
+        await Task { await closeSubscription(id: id) }.value
+        let collected = await collecting.value
+        
+        try Task.checkCancellation()
+        return (collected, isComplete)
     }
     
     /// Publishes an event to all connected relays
@@ -73,6 +136,21 @@ extension RelayPool {
                 reason: "Failed to publish to any specified relay: \(errors)"
             )
         }
+    }
+}
+
+extension Duration {
+    /// A wait of `seconds` that is safe to sleep for, whatever was asked.
+    ///
+    /// Timeouts and delays arrive as `TimeInterval`s from callers and
+    /// configuration, and converting one of those to a duration traps on
+    /// not-a-number and on values too large to count. A negative or
+    /// not-a-number value becomes no wait at all, and the longest wait is a
+    /// day.
+    static func wait(seconds: TimeInterval) -> Duration {
+        // The comparison is also false for not-a-number.
+        guard seconds > 0 else { return .zero }
+        return .seconds(min(seconds, 86_400))
     }
 }
 

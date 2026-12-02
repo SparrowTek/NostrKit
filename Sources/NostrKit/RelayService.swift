@@ -14,11 +14,10 @@ public typealias WebSocketStream = AsyncThrowingStream<URLSessionWebSocketTask.M
 /// allowing you to use async/await patterns to handle incoming messages.
 /// It automatically manages the WebSocket task lifecycle and message reception.
 ///
-/// All stored properties are immutable after `init`. The continuation is
-/// assigned exactly once via `AsyncStream`'s synchronous init closure, so the
-/// type is genuinely thread-safe without any `@unchecked Sendable` escape
-/// hatch — the receive loop runs on URLSession's delegate queue and only
-/// touches `Sendable` state (`continuation` and `task`).
+/// All stored properties are immutable after `init`, so the type is
+/// genuinely thread-safe without any `@unchecked Sendable` escape hatch —
+/// the receive loop runs on URLSession's delegate queue and only touches
+/// `Sendable` state (`continuation` and `task`).
 final class SocketStream: AsyncSequence, Sendable {
     typealias AsyncIterator = WebSocketStream.Iterator
     typealias Element = URLSessionWebSocketTask.Message
@@ -28,11 +27,9 @@ final class SocketStream: AsyncSequence, Sendable {
     private let task: URLSessionWebSocketTask
 
     init(task: URLSessionWebSocketTask) {
-        // AsyncStream's build closure runs synchronously during this call,
-        // so the IUO is guaranteed to be assigned before we read it.
-        var cont: WebSocketStream.Continuation!
-        self.stream = WebSocketStream { cont = $0 }
-        self.continuation = cont
+        let (stream, continuation) = WebSocketStream.makeStream()
+        self.stream = stream
+        self.continuation = continuation
         self.task = task
         task.resume()
         receiveNext()
@@ -163,6 +160,14 @@ public actor RelayService {
     /// How long a single keepalive ping may take before counting as failed.
     private let pingTimeout: TimeInterval = 10
 
+    /// Whether an event the relay sends has to be authentic — carry the id
+    /// its contents hash to, and a valid signature by the key it names — to
+    /// be delivered on ``messages``.
+    ///
+    /// A relay can send anything under anyone's name; the signature is the
+    /// only thing that ties an event to its author.
+    public let verifiesEvents: Bool
+
     /// The WebSocket stream for this relay
     private var stream: SocketStream?
 
@@ -184,6 +189,11 @@ public actor RelayService {
     /// relay's `OK` for it arrives. NIP-42 has relays answer an `AUTH` like
     /// an `EVENT`, and only that answer says whether we are authenticated.
     private var pendingAuthEventID: EventID?
+
+    /// The challenge the relay most recently sent on this connection. It
+    /// stays good for as long as the connection does, so it can be answered
+    /// again; see ``authenticate()``.
+    private var latestAuthChallenge: String?
 
     /// Authentication handler for NIP-42
     public var authenticator: ((AuthChallenge) async throws -> AuthResponse)?
@@ -232,6 +242,13 @@ public actor RelayService {
     private var droppedMessageCount: Int = 0
     private var totalMessagesReceived: Int = 0
 
+    /// How many events this relay has sent that were not authentic, and were
+    /// discarded for it. Always zero when ``verifiesEvents`` is off.
+    ///
+    /// A relay that is merely buggy can produce a few of these. A count that
+    /// keeps growing is a relay making things up.
+    public private(set) var rejectedEventCount: Int = 0
+
     /// Returns statistics about the relay connection
     public var statistics: (received: Int, dropped: Int) {
         (totalMessagesReceived, droppedMessageCount)
@@ -245,16 +262,22 @@ public actor RelayService {
     ///   - bufferSize: Maximum number of messages to buffer (default: 100)
     ///   - connectTimeout: Seconds to wait for the handshake before `connect()` throws (default: 10)
     ///   - pingInterval: Seconds between keepalive pings; `0` disables keepalive (default: 25)
+    ///   - verifiesEvents: Whether events that are not authentic are discarded
+    ///     instead of delivered (default: `true`). Turn it off only if every
+    ///     event is verified somewhere further on; nothing else stands
+    ///     between a relay and what the app shows as someone's words.
     public init(
         url: String,
         bufferSize: Int = 100,
         connectTimeout: TimeInterval = 10,
-        pingInterval: TimeInterval = 25
+        pingInterval: TimeInterval = 25,
+        verifiesEvents: Bool = true
     ) {
         self.url = url
         self.bufferSize = bufferSize
         self.connectTimeout = connectTimeout
         self.pingInterval = pingInterval
+        self.verifiesEvents = verifiesEvents
 
         // The first connection delivers on this stream, so `messages` can be
         // read before `connect()` is called.
@@ -458,6 +481,7 @@ public actor RelayService {
         messageContinuation?.finish()
         messageContinuation = nil
         pendingAuthEventID = nil
+        latestAuthChallenge = nil
         authStatus = .notAuthenticated
     }
 
@@ -581,6 +605,18 @@ public actor RelayService {
             }
             totalMessagesReceived += 1
 
+            // Nothing a relay says about who wrote an event counts until the
+            // signature has been checked, so a forgery goes no further than
+            // this.
+            if verifiesEvents, case .event(_, let event) = relayMessage,
+               (try? KeyPair.verifyEvent(event)) != true {
+                rejectedEventCount += 1
+                if rejectedEventCount == 1 {
+                    relayLogger.warning("\(url) sent an event whose id or signature does not verify; such events are discarded")
+                }
+                return
+            }
+
             // The relay's verdict on an AUTH event we sent, if this is it.
             if case .ok(let eventId, let accepted, let reason) = relayMessage {
                 resolveAuthentication(eventId: eventId, accepted: accepted, reason: reason)
@@ -609,6 +645,7 @@ public actor RelayService {
 
     /// Answers a NIP-42 challenge the relay sent on `socket`.
     private func handleAuthChallenge(_ challenge: String, on socket: SocketStream) async {
+        latestAuthChallenge = challenge
         let authChallenge = AuthChallenge(challenge: challenge, relayURL: url)
 
         guard let authenticator = authenticator else {
@@ -713,15 +750,34 @@ extension RelayService {
         authStatus
     }
     
-    /// Manually triggers authentication if supported by the relay
-    /// - Throws: RelayServiceError if no authenticator is set
-    public func authenticate() async throws {
+    /// Answers the relay's most recent NIP-42 challenge again.
+    ///
+    /// With an authenticator set, challenges are answered as they arrive, so
+    /// this is for when that did not happen or did not work: the
+    /// authenticator was installed after the relay had already asked, or an
+    /// earlier answer failed. A challenge stays valid for as long as the
+    /// connection it arrived on, which is what makes answering it again
+    /// legitimate. A relay that has not sent one on this connection has
+    /// given nothing to answer; some only ask once a request needs it.
+    ///
+    /// - Returns: Whether there was a challenge to answer. What came of
+    ///   answering it is reported by ``authenticationStatus``.
+    /// - Throws: `RelayServiceError.authenticationRequired` if no
+    ///   authenticator is set, `RelayServiceError.notConnected` if there is
+    ///   no connection.
+    @discardableResult
+    public func authenticate() async throws -> Bool {
         guard authenticator != nil else {
             throw RelayServiceError.authenticationRequired
         }
-        
-        // Some relays send AUTH immediately on connection
-        // Others require a request that triggers AUTH
-        // For now, we'll wait for the relay to send AUTH
+        guard let stream else {
+            throw RelayServiceError.notConnected
+        }
+        guard let challenge = latestAuthChallenge else {
+            return false
+        }
+
+        await handleAuthChallenge(challenge, on: stream)
+        return true
     }
 }

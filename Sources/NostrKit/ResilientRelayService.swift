@@ -35,14 +35,18 @@ public actor ResilientRelayService: RelayServiceProtocol {
     
     // MARK: - Initialization
     
+    /// - Parameter verifiesEvents: Whether events that are not authentic are
+    ///   discarded instead of delivered (default: `true`); see
+    ///   ``RelayService/verifiesEvents``.
     public init(
         url: String,
         config: ResilienceConfiguration = .default,
-        bufferSize: Int = 100
+        bufferSize: Int = 100,
+        verifiesEvents: Bool = true
     ) {
         self.url = url
         self.config = config
-        self.baseService = RelayService(url: url, bufferSize: bufferSize)
+        self.baseService = RelayService(url: url, bufferSize: bufferSize, verifiesEvents: verifiesEvents)
         self.backoffManager = BackoffManager(config: config)
         self.heartbeatManager = HeartbeatManager(config: config)
         self.subscriptionManager = SubscriptionStateManager()
@@ -53,8 +57,10 @@ public actor ResilientRelayService: RelayServiceProtocol {
         }
         self.messageContinuation = continuation
         
-        // Setup heartbeat timeout handler
-        Task {
+        // Setup heartbeat timeout handler. The task holds the heartbeat
+        // manager and not the service, which the handler it installs must
+        // not keep alive either.
+        Task { [weak self, heartbeatManager] in
             await heartbeatManager.setTimeoutHandler { [weak self] in
                 await self?.handleHeartbeatTimeout()
             }

@@ -1,5 +1,6 @@
 import Foundation
 import CoreNostr
+import CryptoKit
 import Security
 import CommonCrypto
 
@@ -106,6 +107,14 @@ public actor SecureKeyStore {
     }
     
     /// Key backup format
+    ///
+    /// Two versions exist. Version 2 is what ``createBackup(password:)``
+    /// writes: each private key encrypted with AES-256-GCM under a key
+    /// derived from the password, bound to its identity and permissions, and
+    /// a checksum taken over the fields themselves. Version 1 used AES-CBC
+    /// with nothing to authenticate it, and a checksum over the backup's
+    /// JSON, which is not laid out the same way from one launch of an app to
+    /// the next; it is still read, without that checksum.
     public struct KeyBackup: Codable, Sendable {
         public let version: Int
         public let identities: [BackupIdentity]
@@ -118,6 +127,10 @@ public actor SecureKeyStore {
             public let publicKey: String
             public let salt: String
             public let iterations: Int
+            
+            /// What the key may be used for. Absent from version 1 backups,
+            /// whose keys are restored with full permissions.
+            public let permissions: KeyPermissions?
         }
     }
     
@@ -164,8 +177,12 @@ public actor SecureKeyStore {
     // MARK: - Initialization
     
     /// Creates a new secure key store
-    public init() {
-        self.keychain = KeychainWrapper(service: "com.nostrkit.keystore")
+    ///
+    /// - Parameter service: The Keychain service the store keeps its items
+    ///   under. A store sees the identities stored under its own service and
+    ///   no others, so two stores given different services are independent.
+    public init(service: String = "com.nostrkit.keystore") {
+        self.keychain = KeychainWrapper(service: service)
     }
     
     // MARK: - Key Storage
@@ -190,35 +207,52 @@ public actor SecureKeyStore {
             throw KeyStoreError.identityAlreadyExists(identity)
         }
         
-        // Store private key with appropriate security
-        try await keychain.save(
-            keyPair.privateKey,
-            forKey: privateKeyKey,
-            requiresBiometrics: permissions.requiresBiometrics
-        )
-        
-        // Store public key (less sensitive, can be accessed more easily)
-        let publicKeyKey = "\(identityPrefix).\(identity).public"
-        try await keychain.save(
-            keyPair.publicKey,
-            forKey: publicKeyKey
-        )
-        
-        // Store identity metadata
         let storedIdentity = StoredIdentity(
             id: identity,
             name: name ?? identity,
             metadata: metadata
         )
         
-        let metadataKey = "\(metadataPrefix).\(identity)"
+        do {
+            try await write(keyPair, as: storedIdentity, permissions: permissions)
+        } catch {
+            // Half an identity is worse than none: it could not be listed,
+            // and could not be stored again because its key "already
+            // exists".
+            try? await delete(identity: identity)
+            throw error
+        }
+    }
+    
+    /// Writes an identity's keys, record and permissions, in place of
+    /// whatever is stored under its id.
+    private func write(
+        _ keyPair: KeyPair,
+        as storedIdentity: StoredIdentity,
+        permissions: KeyPermissions
+    ) async throws {
+        let identity = storedIdentity.id
+        
+        // Store private key with appropriate security
+        try await keychain.save(
+            keyPair.privateKey,
+            forKey: "\(identityPrefix).\(identity).private",
+            requiresBiometrics: permissions.requiresBiometrics
+        )
+        
+        // Store public key (less sensitive, can be accessed more easily)
+        try await keychain.save(
+            keyPair.publicKey,
+            forKey: "\(identityPrefix).\(identity).public"
+        )
+        
+        // Store identity metadata
         let metadataData = try JSONEncoder().encode(storedIdentity)
-        try await keychain.save(metadataData, forKey: metadataKey)
+        try await keychain.save(metadataData, forKey: "\(metadataPrefix).\(identity)")
         
         // Store permissions
-        let permissionsKey = "\(permissionsPrefix).\(identity)"
         let permissionsData = try JSONEncoder().encode(permissions)
-        try await keychain.save(permissionsData, forKey: permissionsKey)
+        try await keychain.save(permissionsData, forKey: "\(permissionsPrefix).\(identity)")
     }
     
     /// Retrieves a key pair for an identity
@@ -271,6 +305,23 @@ public actor SecureKeyStore {
         await updateLastUsed(for: identity)
         
         return try KeyPair(privateKey: nsec)
+    }
+    
+    /// The public key of an identity.
+    ///
+    /// The public key is stored apart from the private one and is not
+    /// protected the way that is, so reading it asks for no fingerprint or
+    /// face, and is no use of the key that ``KeyPermissions`` would have a
+    /// say in.
+    ///
+    /// - Parameter identity: The identity identifier
+    /// - Throws: ``KeyStoreError/identityNotFound(_:)`` if there is no such
+    ///   identity
+    public func publicKey(for identity: String) async throws -> PublicKey {
+        guard let publicKey = try? await keychain.loadString(key: "\(identityPrefix).\(identity).public") else {
+            throw KeyStoreError.identityNotFound(identity)
+        }
+        return publicKey
     }
     
     /// Deletes an identity from the keystore
@@ -390,103 +441,122 @@ public actor SecureKeyStore {
     
     // MARK: - Key Backup & Recovery
     
+    /// The version of the backup format ``createBackup(password:)`` writes.
+    private static let backupVersion = 2
+    
+    /// How many rounds of PBKDF2-HMAC-SHA256 turn the password into a key.
+    private static let backupKeyIterations = 600_000
+    
+    /// The rounds a backup may ask for. The number is read from the backup
+    /// itself, and a file that asked for none, or for a few billion, is not
+    /// one to do as it says.
+    private static let acceptedBackupKeyIterations = 1...10_000_000
+    
     /// Creates a backup of all identities
+    ///
+    /// Each private key is encrypted under a key derived from `password`.
+    /// The names, metadata and permissions of the identities are not secret
+    /// and are stored as they are.
+    ///
     /// - Parameter password: Password to encrypt the backup
     /// - Returns: Encrypted backup data
     public func createBackup(password: String) async throws -> Data {
-        let identities = try await listIdentities()
+        try await createBackup(password: password, iterations: Self.backupKeyIterations)
+    }
+    
+    /// - Parameter iterations: The key-derivation rounds. The public entry
+    ///   point uses ``backupKeyIterations``; tests ask for far fewer.
+    func createBackup(password: String, iterations: Int) async throws -> Data {
         var backupIdentities: [KeyBackup.BackupIdentity] = []
         
-        for identity in identities {
+        for identity in try await listIdentities() {
             let keyPair = try await retrieve(identity: identity.id)
+            let permissions = try await getPermissions(for: identity.id)
             
             // Generate salt for this identity
             let salt = try NostrCrypto.randomBytes(count: 32)
             
             // Derive encryption key from password
-            let iterations = 100_000
-            let keyData = try deriveKey(
-                from: password,
-                salt: salt,
-                iterations: iterations
-            )
+            let key = try Self.backupKey(from: password, salt: salt, iterations: iterations)
             
-            // Encrypt private key
-            let iv = try NostrCrypto.randomBytes(count: 16)
-            let encrypted = try NostrCrypto.aesEncrypt(
-                plaintext: Data(keyPair.privateKey.utf8),
-                key: keyData,
-                iv: iv
+            // Encrypt private key. What is authenticated along with it ties
+            // the ciphertext to this identity: it cannot be moved to another
+            // one, or given other permissions, and still open.
+            let sealed = try AES.GCM.seal(
+                Data(keyPair.privateKey.utf8),
+                using: key,
+                authenticating: Self.backupAssociatedData(
+                    identity: identity.id,
+                    publicKey: keyPair.publicKey,
+                    permissions: permissions
+                )
             )
-            
-            let encryptedWithIV = iv + encrypted
+            guard let encrypted = sealed.combined else {
+                throw NostrError.encryptionError(operation: .encrypt, reason: "Could not seal the private key")
+            }
             
             backupIdentities.append(
                 KeyBackup.BackupIdentity(
                     identity: identity,
-                    encryptedPrivateKey: encryptedWithIV.base64EncodedString(),
+                    encryptedPrivateKey: encrypted.base64EncodedString(),
                     publicKey: keyPair.publicKey,
                     salt: salt.base64EncodedString(),
-                    iterations: iterations
+                    iterations: iterations,
+                    permissions: permissions
                 )
             )
         }
         
         let backup = KeyBackup(
-            version: 1,
+            version: Self.backupVersion,
             identities: backupIdentities,
             createdAt: Date(),
-            checksum: "" // Will be set after encoding
+            checksum: Self.checksum(of: backupIdentities)
         )
         
-        var backupData = try JSONEncoder().encode(backup)
-        
-        // Add checksum
-        let checksum = NostrCrypto.sha256(backupData).hex
-        var backupWithChecksum = backup
-        backupWithChecksum = KeyBackup(
-            version: backup.version,
-            identities: backup.identities,
-            createdAt: backup.createdAt,
-            checksum: checksum
-        )
-        
-        backupData = try JSONEncoder().encode(backupWithChecksum)
-        
-        return backupData
+        return try JSONEncoder().encode(backup)
     }
     
     /// Restores identities from a backup
+    ///
+    /// Every key in the backup is recovered before any is stored, so a wrong
+    /// password or a damaged backup leaves the store as it was.
+    ///
     /// - Parameters:
     ///   - backupData: The backup data
     ///   - password: Password to decrypt the backup
-    ///   - overwrite: Whether to overwrite existing identities
+    ///   - overwrite: Whether to overwrite existing identities. If `false`,
+    ///     an identity whose id is already in the store is left alone.
     /// - Returns: Number of identities restored
+    /// - Throws: ``KeyStoreError/authenticationFailed`` if `password` does
+    ///   not open the backup; ``KeyStoreError/backupCorrupted`` if the data
+    ///   is not a backup this version can read, or has been damaged.
     @discardableResult
     public func restoreBackup(
         from backupData: Data,
         password: String,
         overwrite: Bool = false
     ) async throws -> Int {
-        let backup = try JSONDecoder().decode(KeyBackup.self, from: backupData)
-        
-        // Verify checksum
-        var backupForChecksum = backup
-        backupForChecksum = KeyBackup(
-            version: backup.version,
-            identities: backup.identities,
-            createdAt: backup.createdAt,
-            checksum: ""
-        )
-        
-        let dataForChecksum = try JSONEncoder().encode(backupForChecksum)
-        let calculatedChecksum = NostrCrypto.sha256(dataForChecksum).hex
-        
-        guard calculatedChecksum == backup.checksum else {
+        guard let backup = try? JSONDecoder().decode(KeyBackup.self, from: backupData) else {
             throw KeyStoreError.backupCorrupted
         }
         
-        var restoredCount = 0
+        switch backup.version {
+        case 1:
+            // Its checksum was taken over JSON as the encoder happened to
+            // lay it out when the backup was made. There is no telling that
+            // layout now, so there is nothing to compare with; the keys are
+            // checked one by one below instead.
+            break
+        case Self.backupVersion:
+            guard backup.checksum == Self.checksum(of: backup.identities) else {
+                throw KeyStoreError.backupCorrupted
+            }
+        default:
+            throw KeyStoreError.backupCorrupted
+        }
+        
+        var recovered: [(keyPair: KeyPair, backup: KeyBackup.BackupIdentity)] = []
         
         for backupIdentity in backup.identities {
             // Check if identity exists
@@ -496,44 +566,106 @@ public actor SecureKeyStore {
                 continue
             }
             
-            // Decrypt private key
-            guard let salt = Data(base64Encoded: backupIdentity.salt),
-                  let encryptedData = Data(base64Encoded: backupIdentity.encryptedPrivateKey) else {
-                throw KeyStoreError.backupCorrupted
-            }
-
-            let keyData = try deriveKey(
-                from: password,
-                salt: salt,
-                iterations: backupIdentity.iterations
-            )
-
-            let iv = encryptedData.prefix(16)
-            let ciphertext = encryptedData.dropFirst(16)
-
-            let decrypted = try NostrCrypto.aesDecrypt(
-                ciphertext: ciphertext,
-                key: keyData,
-                iv: iv
-            )
-
-            guard let privateKeyHex = String(data: decrypted, encoding: .utf8) else {
-                throw KeyStoreError.backupCorrupted
-            }
-            let keyPair = try KeyPair(privateKey: privateKeyHex)
-            
-            // Restore identity
-            try await store(
-                keyPair,
-                for: backupIdentity.identity.id,
-                name: backupIdentity.identity.name,
-                metadata: backupIdentity.identity.metadata
-            )
-            
-            restoredCount += 1
+            let keyPair = try Self.keyPair(in: backupIdentity, version: backup.version, password: password)
+            recovered.append((keyPair, backupIdentity))
         }
         
-        return restoredCount
+        for (keyPair, backupIdentity) in recovered {
+            try await write(
+                keyPair,
+                as: backupIdentity.identity,
+                permissions: backupIdentity.permissions ?? .full
+            )
+        }
+        
+        return recovered.count
+    }
+    
+    /// Recovers the key pair of one identity in a backup.
+    private static func keyPair(
+        in backupIdentity: KeyBackup.BackupIdentity,
+        version: Int,
+        password: String
+    ) throws -> KeyPair {
+        guard let salt = Data(base64Encoded: backupIdentity.salt), !salt.isEmpty,
+              let encrypted = Data(base64Encoded: backupIdentity.encryptedPrivateKey),
+              acceptedBackupKeyIterations.contains(backupIdentity.iterations) else {
+            throw KeyStoreError.backupCorrupted
+        }
+        
+        let key = try backupKey(from: password, salt: salt, iterations: backupIdentity.iterations)
+        
+        let privateKey: Data
+        do {
+            if version == 1 {
+                // A 16-byte initialization vector, then AES-CBC ciphertext.
+                privateKey = try NostrCrypto.aesDecrypt(
+                    ciphertext: Data(encrypted.dropFirst(16)),
+                    key: key.withUnsafeBytes { Data($0) },
+                    iv: Data(encrypted.prefix(16))
+                )
+            } else {
+                privateKey = try AES.GCM.open(
+                    AES.GCM.SealedBox(combined: encrypted),
+                    using: key,
+                    authenticating: backupAssociatedData(
+                        identity: backupIdentity.identity.id,
+                        publicKey: backupIdentity.publicKey,
+                        permissions: backupIdentity.permissions ?? .full
+                    )
+                )
+            }
+        } catch {
+            // Decryption fails the same way for a wrong password and for a
+            // ciphertext that was altered. The password is by far the more
+            // likely, and the one the person can do something about.
+            throw KeyStoreError.authenticationFailed
+        }
+        
+        // The key that came out has to be the one the backup says it holds.
+        // For a version 1 backup this is the only check there is: nothing
+        // authenticates AES-CBC, and a wrong password now and then decrypts
+        // to something well-formed.
+        guard let keyPair = try? KeyPair(privateKey: String(decoding: privateKey, as: UTF8.self)),
+              keyPair.publicKey == backupIdentity.publicKey else {
+            throw version == 1 ? KeyStoreError.authenticationFailed : KeyStoreError.backupCorrupted
+        }
+        return keyPair
+    }
+    
+    /// The checksum of a backup's identities, which tells a damaged backup
+    /// from a sound one before any work is done on it.
+    ///
+    /// It is taken over the fields themselves, one to a line, and not over
+    /// their JSON. How JSON comes out — the order of an object's keys above
+    /// all — differs from one launch of an app to the next, and a checksum
+    /// that depends on it cannot be reproduced when the backup is read back.
+    static func checksum(of identities: [KeyBackup.BackupIdentity]) -> String {
+        let fields = identities.flatMap {
+            [$0.identity.id, $0.publicKey, $0.encryptedPrivateKey, $0.salt, String($0.iterations)]
+        }
+        let lines = ["nostrkit-backup-\(backupVersion)"] + fields
+        return NostrCrypto.sha256(Data(lines.joined(separator: "\n").utf8)).hex
+    }
+    
+    /// What is authenticated together with an identity's encrypted key: who
+    /// it belongs to, and what it may be used for.
+    private static func backupAssociatedData(
+        identity: String,
+        publicKey: PublicKey,
+        permissions: KeyPermissions
+    ) -> Data {
+        let fields = [
+            identity,
+            publicKey,
+            String(permissions.canSign),
+            String(permissions.canDecrypt),
+            String(permissions.canDerive),
+            String(permissions.requiresBiometrics),
+            // The date's exact bits, as they survive a trip through JSON.
+            permissions.expiresAt.map { String($0.timeIntervalSinceReferenceDate.bitPattern) } ?? "never"
+        ]
+        return Data(fields.joined(separator: "\n").utf8)
     }
     
     // MARK: - Permissions
@@ -599,8 +731,16 @@ public actor SecureKeyStore {
         }
     }
     
-    private func deriveKey(from password: String, salt: Data, iterations: Int) throws -> Data {
-        // Use PBKDF2 for key derivation
+    /// Derives the key a backup's private keys are encrypted under, with
+    /// PBKDF2-HMAC-SHA256.
+    ///
+    /// - Throws: ``KeyStoreError/backupCorrupted`` for a number of rounds
+    ///   outside what a backup may ask for.
+    static func backupKey(from password: String, salt: Data, iterations: Int) throws -> SymmetricKey {
+        guard acceptedBackupKeyIterations.contains(iterations), let rounds = UInt32(exactly: iterations) else {
+            throw KeyStoreError.backupCorrupted
+        }
+        
         let passwordData = Data(password.utf8)
         var derivedKey = Data(count: 32)
         
@@ -614,7 +754,7 @@ public actor SecureKeyStore {
                         saltBytes.baseAddress,
                         salt.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(iterations),
+                        rounds,
                         derivedKeyBytes.baseAddress,
                         32
                     )
@@ -626,7 +766,7 @@ public actor SecureKeyStore {
             throw NostrError.cryptographyError(operation: .keyDerivation, reason: "PBKDF2 failed")
         }
         
-        return derivedKey
+        return SymmetricKey(data: derivedKey)
     }
 }
 

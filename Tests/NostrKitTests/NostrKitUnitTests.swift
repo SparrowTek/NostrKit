@@ -10,7 +10,7 @@ struct NostrKitUnitTests {
     private func createTestKeyPair() throws -> KeyPair {
         return try KeyPair.generate()
     }
-    
+
     private func createTestEvent(keyPair: KeyPair, kind: Int = 1, content: String = "Test content") throws -> NostrEvent {
         let event = NostrEvent(
             pubkey: keyPair.publicKey,
@@ -396,30 +396,59 @@ struct NostrKitUnitTests {
     
     @Test("SecureKeyStore stores and retrieves keys")
     func testSecureKeyStoreBasicOperations() async throws {
-        let keyStore = SecureKeyStore()
-        let keyPair = try createTestKeyPair()
-        let testIdentity = "test_identity_\(UUID().uuidString)"
+        try await withIsolatedKeyStore { keyStore in
+            let keyPair = try createTestKeyPair()
+            let testIdentity = "test_identity_\(UUID().uuidString)"
         
-        // Store key pair
-        try await keyStore.store(
-            keyPair,
-            for: testIdentity,
-            name: "Test Identity",
-            permissions: .full
-        )
+            // Store key pair
+            try await keyStore.store(
+                keyPair,
+                for: testIdentity,
+                name: "Test Identity",
+                permissions: .full
+            )
         
-        // Retrieve key pair
-        let retrievedKeyPair = try await keyStore.retrieve(identity: testIdentity)
-        #expect(retrievedKeyPair.publicKey == keyPair.publicKey)
-        #expect(retrievedKeyPair.privateKey == keyPair.privateKey)
+            // Retrieve key pair
+            let retrievedKeyPair = try await keyStore.retrieve(identity: testIdentity)
+            #expect(retrievedKeyPair.publicKey == keyPair.publicKey)
+            #expect(retrievedKeyPair.privateKey == keyPair.privateKey)
         
-        // List identities
-        let identities = try await keyStore.listIdentities()
-        #expect(identities.contains { $0.id == testIdentity })
-        #expect(identities.first { $0.id == testIdentity }?.name == "Test Identity")
+            // List identities
+            let identities = try await keyStore.listIdentities()
+            #expect(identities.contains { $0.id == testIdentity })
+            #expect(identities.first { $0.id == testIdentity }?.name == "Test Identity")
+            
+            // The public key alone, by the name the identity is stored under
+            #expect(try await keyStore.publicKey(for: testIdentity) == keyPair.publicKey)
+            await #expect(throws: SecureKeyStore.KeyStoreError.self) {
+                try await keyStore.publicKey(for: "no such identity")
+            }
+        }
+    }
+    
+    // MARK: - Keychain
+    
+    @Test("Saving under a key that already holds a value replaces the value")
+    func testKeychainSaveReplaces() async throws {
+        let keychain = KeychainWrapper(service: "com.nostrkit.tests.\(UUID().uuidString)")
         
-        // Clean up
-        try? await keyStore.delete(identity: testIdentity)
+        try await KeychainAccess.with {
+            try await keychain.save("first", forKey: "item")
+            let saveAgain: Result<Void, any Error>
+            do {
+                try await keychain.save("second", forKey: "item")
+                saveAgain = .success(())
+            } catch {
+                saveAgain = .failure(error)
+            }
+            let stored = try? await keychain.loadString(key: "item")
+            try await keychain.delete(key: "item")
+            
+            #expect(throws: Never.self) { try saveAgain.get() }
+            #expect(stored == "second")
+            #expect(await keychain.exists(key: "item") == false)
+            #expect(await keychain.allKeys().isEmpty)
+        }
     }
     
     // MARK: - RelayDiscovery Tests
@@ -493,46 +522,282 @@ struct NostrKitUnitTests {
     
     @Test("EncryptionManager encrypts and decrypts messages")
     func testEncryptionManagerBasicOperations() async throws {
-        let keyStore = SecureKeyStore()
-        let encryptionManager = EncryptionManager(keyStore: keyStore)
+        try await withIsolatedKeyStore { keyStore in
+            let encryptionManager = EncryptionManager(keyStore: keyStore)
         
-        let senderKeyPair = try createTestKeyPair()
-        let recipientKeyPair = try createTestKeyPair()
-        let senderIdentity = "sender_\(UUID().uuidString)"
-        let recipientIdentity = "recipient_\(UUID().uuidString)"
+            let senderKeyPair = try createTestKeyPair()
+            let recipientKeyPair = try createTestKeyPair()
+            let senderIdentity = "sender_\(UUID().uuidString)"
+            let recipientIdentity = "recipient_\(UUID().uuidString)"
         
-        // Store key pairs
-        try await keyStore.store(senderKeyPair, for: senderIdentity, permissions: .full)
-        try await keyStore.store(recipientKeyPair, for: recipientIdentity, permissions: .full)
+            // Store key pairs
+            try await keyStore.store(senderKeyPair, for: senderIdentity, permissions: .full)
+            try await keyStore.store(recipientKeyPair, for: recipientIdentity, permissions: .full)
         
-        let testMessage = "This is a secret message"
+            let testMessage = "This is a secret message"
         
-        // Encrypt message
-        let encryptedContent = try await encryptionManager.encrypt(
-            message: testMessage,
-            to: recipientKeyPair.publicKey,
-            from: senderIdentity,
-            method: .nip04 // Using NIP-04 as it's simpler for testing
+            // Encrypt message
+            let encryptedContent = try await encryptionManager.encrypt(
+                message: testMessage,
+                to: recipientKeyPair.publicKey,
+                from: senderIdentity,
+                method: .nip04 // Using NIP-04 as it's simpler for testing
+            )
+        
+            #expect(encryptedContent.content != testMessage)
+            #expect(encryptedContent.method == .nip04)
+        
+            // Decrypt message
+            let decryptedMessage = try await encryptionManager.decrypt(
+                content: encryptedContent,
+                from: senderKeyPair.publicKey,
+                to: recipientIdentity
+            )
+        
+            #expect(decryptedMessage == testMessage)
+        }
+    }
+    
+    // MARK: - Gift Wrap (NIP-59)
+    
+    /// Runs `body` with an encryption manager whose key store holds `sender`
+    /// and `recipient` under those names.
+    private func withEncryptionManager(
+        sender: KeyPair,
+        recipient: KeyPair,
+        _ body: (EncryptionManager) async throws -> Void
+    ) async throws {
+        try await withIsolatedKeyStore { keyStore in
+            try await keyStore.store(sender, for: "sender", permissions: .full)
+            try await keyStore.store(recipient, for: "recipient", permissions: .full)
+            try await body(EncryptionManager(keyStore: keyStore))
+        }
+    }
+    
+    @Test("A gift wrap made here is one any NIP-59 client can open, and the other way round")
+    func testGiftWrapInteroperates() async throws {
+        let sender = try createTestKeyPair()
+        let recipient = try createTestKeyPair()
+        try await withEncryptionManager(sender: sender, recipient: recipient) { manager in
+            let event = NostrEvent(pubkey: sender.publicKey, kind: 14, tags: [["p", recipient.publicKey]], content: "wrapped here")
+        
+            // Made by the manager, opened by the reference routine.
+            let wrapped = try await manager.giftWrap(event: event, to: recipient.publicKey, from: "sender")
+            #expect(wrapped.giftWrapEvent.kind == 1059)
+            #expect(wrapped.giftWrapEvent.pubkey == wrapped.ephemeralKey.publicKey)
+            #expect(wrapped.giftWrapEvent.pubkey != sender.publicKey)
+            #expect(wrapped.sealEvent.kind == 13)
+            #expect(wrapped.sealEvent.pubkey == sender.publicKey)
+        
+            let (rumor, seal) = try NIP59.unwrapAndOpen(wrapped.giftWrapEvent, recipientKeyPair: recipient)
+            #expect(seal.id == wrapped.sealEvent.id)
+            #expect(rumor.content == "wrapped here")
+            #expect(rumor.kind == 14)
+            #expect(rumor.tags == [["p", recipient.publicKey]])
+            #expect(rumor.pubkey == sender.publicKey)
+            #expect(rumor.createdAt == event.createdAt)
+        
+            // Made by the reference routine, opened by the manager.
+            let fromElsewhere = try NIP17.createDirectMessage(
+                content: "wrapped elsewhere",
+                senderKeyPair: sender,
+                recipientPublicKeys: [recipient.publicKey]
+            )
+            let forRecipient = try #require(fromElsewhere.first { $0.tags.contains { $0 == ["p", recipient.publicKey] } })
+            let opened = try await manager.unwrapGift(forRecipient, using: "recipient")
+            #expect(opened.content == "wrapped elsewhere")
+            #expect(opened.pubkey == sender.publicKey)
+        }
+    }
+    
+    @Test("What comes out of a gift wrap is an unsigned event with its id")
+    func testUnwrappedRumorIsUnsigned() async throws {
+        let sender = try createTestKeyPair()
+        let recipient = try createTestKeyPair()
+        try await withEncryptionManager(sender: sender, recipient: recipient) { manager in
+        
+            let wrapped = try await manager.giftWrap(
+                event: NostrEvent(pubkey: sender.publicKey, kind: 14, content: "hello"),
+                to: recipient.publicKey,
+                from: "sender"
+            )
+            let rumor = try await manager.unwrapGift(wrapped.giftWrapEvent, using: "recipient")
+        
+            // Not a made-up signature that makes the event look signed.
+            #expect(rumor.sig.isEmpty)
+            #expect(rumor.id == rumor.calculateId())
+        }
+    }
+    
+    @Test("A gift wrap whose message names someone other than its sealer as author is refused")
+    func testGiftWrapImpersonation() async throws {
+        let alice = try createTestKeyPair()
+        let mallory = try createTestKeyPair()
+        let recipient = try createTestKeyPair()
+        try await withEncryptionManager(sender: alice, recipient: recipient) { manager in
+        
+            // Mallory seals, with her own key, a message that claims to be Alice's.
+            let claimed = NostrEvent(pubkey: alice.publicKey, kind: 14, content: "it's me, Alice")
+            let rumor: [String: Any] = [
+                "id": claimed.calculateId(),
+                "pubkey": claimed.pubkey,
+                "created_at": claimed.createdAt,
+                "kind": claimed.kind,
+                "tags": claimed.tags,
+                "content": claimed.content
+            ]
+            let sealContent = try NIP44.encrypt(
+                plaintext: String(decoding: try JSONSerialization.data(withJSONObject: rumor), as: UTF8.self),
+                senderPrivateKey: mallory.privateKey,
+                recipientPublicKey: recipient.publicKey
+            )
+            let seal = try mallory.signEvent(NostrEvent(pubkey: mallory.publicKey, kind: 13, content: sealContent))
+            let forged = try NIP59.createGiftWrap(seal: seal, recipientPublicKey: recipient.publicKey)
+        
+            await #expect(throws: (any Error).self) {
+                _ = try await manager.unwrapGift(forged, using: "recipient")
+            }
+        }
+    }
+    
+    @Test("An anonymous gift wrap is sealed by a key that is nobody's")
+    func testAnonymousGiftWrap() async throws {
+        let sender = try createTestKeyPair()
+        let recipient = try createTestKeyPair()
+        try await withEncryptionManager(sender: sender, recipient: recipient) { manager in
+        
+            let wrapped = try await manager.giftWrap(
+                event: NostrEvent(pubkey: sender.publicKey, kind: 14, content: "from no one"),
+                to: recipient.publicKey
+            )
+        
+            #expect(wrapped.sealEvent.pubkey != sender.publicKey)
+            let rumor = try await manager.unwrapGift(wrapped.giftWrapEvent, using: "recipient")
+            #expect(rumor.content == "from no one")
+            #expect(rumor.pubkey == wrapped.sealEvent.pubkey)
+            #expect(rumor.pubkey != sender.publicKey)
+        }
+    }
+    
+    // MARK: - Lists (NIP-51)
+    
+    private static let listItems: [ProfileManager.UserList.ListItem] = [
+        .pubkey(String(repeating: "a", count: 64), relay: nil, petname: nil),
+        .pubkey(String(repeating: "b", count: 64), relay: "wss://relay.example.com", petname: "bob"),
+        .event(String(repeating: "c", count: 64), relay: nil),
+        .hashtag("nostr"),
+        .word("spam")
+    ]
+    
+    @Test("A private list keeps its items out of the event's public tags")
+    func testPrivateListHidesItsItems() throws {
+        let keyPair = try createTestKeyPair()
+        
+        let event = try ProfileManager.listEvent(
+            type: .mute,
+            items: Self.listItems,
+            name: "Muted",
+            encrypted: true,
+            keyPair: keyPair
         )
         
-        #expect(encryptedContent.content != testMessage)
-        #expect(encryptedContent.method == .nip04)
+        // Nothing an onlooker can read says who or what is on the list.
+        #expect(event.tags == [["name", "Muted"]])
+        #expect(!event.content.isEmpty)
+        for item in Self.listItems {
+            #expect(!event.content.contains(item.tag[1]))
+        }
+        #expect(try KeyPair.verifyEvent(event))
         
-        // Decrypt message
-        let decryptedMessage = try await encryptionManager.decrypt(
-            content: encryptedContent,
-            from: senderKeyPair.publicKey,
-            to: recipientIdentity
+        // The owner reads all of it back.
+        let items = try ProfileManager.privateItems(in: event.content, keyPair: keyPair)
+        #expect(items.map(\.tag) == Self.listItems.map(\.tag))
+        
+        // Nobody else does.
+        #expect(throws: (any Error).self) {
+            try ProfileManager.privateItems(in: event.content, keyPair: try KeyPair.generate())
+        }
+    }
+    
+    @Test("A public list carries its items as tags and has no content")
+    func testPublicListItems() throws {
+        let keyPair = try createTestKeyPair()
+        
+        let event = try ProfileManager.listEvent(
+            type: .mute,
+            items: Self.listItems,
+            name: nil,
+            encrypted: false,
+            keyPair: keyPair
         )
         
-        #expect(decryptedMessage == testMessage)
+        #expect(event.content.isEmpty)
+        #expect(event.tags == [
+            ["p", String(repeating: "a", count: 64)],
+            // A petname is the fourth element, whether or not there is a relay.
+            ["p", String(repeating: "b", count: 64), "wss://relay.example.com", "bob"],
+            ["e", String(repeating: "c", count: 64)],
+            ["t", "nostr"],
+            ["word", "spam"]
+        ])
+    }
+    
+    @Test("A petname without a relay does not land in the relay's place")
+    func testPetnameWithoutRelay() {
+        let item = ProfileManager.UserList.ListItem.pubkey(String(repeating: "a", count: 64), relay: nil, petname: "alice")
+        #expect(item.tag == ["p", String(repeating: "a", count: 64), "", "alice"])
+    }
+    
+    @Test("Relay lists write their relays the way NIP-51 does, and still read the old way")
+    func testRelayListItems() {
+        let relay = ProfileManager.UserList.ListItem.relay("wss://relay.example.com")
+        #expect(relay.tag == ["relay", "wss://relay.example.com"])
         
-        // Clean up
-        try? await keyStore.delete(identity: senderIdentity)
-        try? await keyStore.delete(identity: recipientIdentity)
+        #expect(ProfileManager.UserList.ListItem(fromTag: ["relay", "wss://relay.example.com"])?.tag == relay.tag)
+        #expect(ProfileManager.UserList.ListItem(fromTag: ["r", "wss://relay.example.com"])?.tag == relay.tag)
+    }
+    
+    @Test("A list encrypted the old way, with NIP-04, is still read")
+    func testLegacyPrivateList() throws {
+        let keyPair = try createTestKeyPair()
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: Self.listItems.map(\.tag)), as: UTF8.self)
+        let legacy = try keyPair.encrypt(message: json, to: keyPair.publicKey)
+        #expect(legacy.contains("?iv="))
+        
+        let items = try ProfileManager.privateItems(in: legacy, keyPair: keyPair)
+        #expect(items.map(\.tag) == Self.listItems.map(\.tag))
+    }
+    
+    @Test("Each kind of list has the kind NIP-51 gives it, and no two share one")
+    func testListKinds() {
+        #expect(ProfileManager.ListType.mute.eventKind == 10000)
+        #expect(ProfileManager.ListType.pin.eventKind == 10001)
+        #expect(ProfileManager.ListType.bookmark.eventKind == 10003)
+        #expect(ProfileManager.ListType.communities.eventKind == 10004)
+        #expect(ProfileManager.ListType.publicChats.eventKind == 10005)
+        #expect(ProfileManager.ListType.blockedRelays.eventKind == 10006)
+        #expect(ProfileManager.ListType.searchRelays.eventKind == 10007)
+        #expect(ProfileManager.ListType.interests.eventKind == 10015)
+        #expect(ProfileManager.ListType.emojis.eventKind == 10030)
+        
+        // These kinds are replaceable: one event per kind per user. Two lists
+        // on the same kind would overwrite each other with every save.
+        let kinds = ProfileManager.ListType.allCases.map(\.eventKind)
+        #expect(Set(kinds).count == kinds.count)
     }
     
     // MARK: - SocialManager Tests
+    
+    @Test("Zap totals count only amounts above zero and stop at the largest value")
+    func testZapTotalsFromUntrustedAmounts() {
+        #expect(SocialManager.total(of: [1_000, 2_500]) == 3_500)
+        #expect(SocialManager.total(of: []) == 0)
+        
+        // Receipts are written by whoever sends them, amounts included.
+        #expect(SocialManager.total(of: [-5_000, 0, 7, .min]) == 7)
+        #expect(SocialManager.total(of: [.max, 5]) == .max)
+        #expect(SocialManager.total(of: [.max, .max, .max]) == .max)
+    }
     
     @Test("SocialManager data structures work correctly")
     func testSocialManagerFollowList() async throws {

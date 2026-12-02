@@ -306,11 +306,21 @@ public actor EncryptionManager {
     
     // MARK: - Gift Wrap (NIP-59)
     
-    /// Creates a gift-wrapped event for anonymous communication
+    /// Gift-wraps an event for a recipient (NIP-59).
+    ///
+    /// The event's kind, tags, content and time become an unsigned rumor;
+    /// the rumor is sealed under the sender's key, and the seal wrapped
+    /// under a one-time key, so that a relay sees neither who wrote it nor
+    /// what it says. The result is what any NIP-59 client produces and can
+    /// open.
+    ///
     /// - Parameters:
-    ///   - event: The event to wrap
+    ///   - event: The event to wrap. Its author and signature are not used:
+    ///     the rumor is the sender's, and a rumor is never signed.
     ///   - recipientPublicKey: The recipient's public key
-    ///   - senderIdentity: Optional sender identity (nil for anonymous)
+    ///   - senderIdentity: The identity to seal with, or `nil` to seal with a
+    ///     throwaway key, which leaves the recipient no way to tell who the
+    ///     sender was
     /// - Returns: Gift wrap containing seal and gift wrap events
     public func giftWrap(
         event: NostrEvent,
@@ -320,59 +330,33 @@ public actor EncryptionManager {
         // Create ephemeral key for the gift wrap
         let ephemeralKey = try KeyPair.generate()
         
-        // Get sender key (or use ephemeral for anonymous)
+        // Get sender key (or a throwaway one of its own for anonymous)
         let senderKey: KeyPair
         if let identity = senderIdentity {
             senderKey = try await keyStore.retrieve(identity: identity)
         } else {
-            senderKey = ephemeralKey
+            senderKey = try KeyPair.generate()
         }
         
-        // Serialize the inner event
-        _ = try event.jsonString()
-        
         // Create rumor (unsigned event)
-        let rumor = Rumor(
+        let rumor = NostrEvent(
             pubkey: senderKey.publicKey,
-            createdAt: Date(),
+            createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt)),
             kind: event.kind,
             tags: event.tags,
             content: event.content
         )
         
-        // Create seal event (kind 13)
-        let sealContent = try NIP44.encrypt(
-            plaintext: try JSONEncoder().encode(rumor).base64EncodedString(),
-            senderPrivateKey: senderKey.privateKey,
+        let sealEvent = try NIP59.createSeal(
+            rumor: rumor,
+            senderKeyPair: senderKey,
             recipientPublicKey: recipientPublicKey
         )
-        
-        var sealEvent = NostrEvent(
-            pubkey: senderKey.publicKey,
-            createdAt: Date().addingTimeInterval(-Double.random(in: 0...172800)), // Random time up to 2 days ago
-            kind: 13, // Seal event kind
-            tags: [],
-            content: sealContent
+        let giftWrapEvent = try NIP59.createGiftWrap(
+            seal: sealEvent,
+            recipientPublicKey: recipientPublicKey,
+            wrappingKeyPair: ephemeralKey
         )
-        
-        sealEvent = try senderKey.signEvent(sealEvent)
-        
-        // Create gift wrap event (kind 1059)
-        let giftWrapContent = try NIP44.encrypt(
-            plaintext: try sealEvent.jsonString(),
-            senderPrivateKey: ephemeralKey.privateKey,
-            recipientPublicKey: recipientPublicKey
-        )
-        
-        var giftWrapEvent = NostrEvent(
-            pubkey: ephemeralKey.publicKey,
-            createdAt: Date().addingTimeInterval(-Double.random(in: 0...172800)), // Random time up to 2 days ago
-            kind: 1059, // Gift wrap kind
-            tags: [["p", recipientPublicKey]],
-            content: giftWrapContent
-        )
-        
-        giftWrapEvent = try ephemeralKey.signEvent(giftWrapEvent)
         
         return GiftWrap(
             sealEvent: sealEvent,
@@ -381,16 +365,20 @@ public actor EncryptionManager {
         )
     }
     
-    /// Unwraps a gift-wrapped event
+    /// Unwraps a gift-wrapped event (NIP-59).
+    ///
     /// - Parameters:
     ///   - giftWrapEvent: The gift wrap event (kind 1059)
     ///   - recipientIdentity: The recipient's identity
-    /// - Returns: The unwrapped original event
+    /// - Returns: The rumor that was wrapped: an unsigned event (`sig` is
+    ///   empty) with its id filled in, whose `pubkey` is the key that sealed
+    ///   it. A rumor claiming any other author is refused, so the author can
+    ///   be taken at its word.
     public func unwrapGift(
         _ giftWrapEvent: NostrEvent,
         using recipientIdentity: String
     ) async throws -> NostrEvent {
-        guard giftWrapEvent.kind == 1059 else {
+        guard giftWrapEvent.kind == EventKind.giftWrap else {
             throw NostrError.validationError(
                 field: "kind",
                 reason: "Not a gift wrap event"
@@ -398,41 +386,7 @@ public actor EncryptionManager {
         }
         
         let recipientKey = try await keyStore.retrieve(identity: recipientIdentity)
-        
-        // Decrypt gift wrap to get seal event
-        let sealEventJson = try NIP44.decrypt(
-            payload: giftWrapEvent.content,
-            recipientPrivateKey: recipientKey.privateKey,
-            senderPublicKey: giftWrapEvent.pubkey
-        )
-        
-        let sealEvent = try JSONDecoder().decode(NostrEvent.self, from: Data(sealEventJson.utf8))
-        
-        // Decrypt seal to get rumor
-        let rumorData = try NIP44.decrypt(
-            payload: sealEvent.content,
-            recipientPrivateKey: recipientKey.privateKey,
-            senderPublicKey: sealEvent.pubkey
-        )
-        
-        guard let rumorBase64 = Data(base64Encoded: rumorData) else {
-            throw NostrError.serializationError(type: "Rumor", reason: "Invalid base64")
-        }
-        
-        let rumor = try JSONDecoder().decode(Rumor.self, from: rumorBase64)
-        
-        // Convert rumor to event
-        let event = try NostrEvent(
-            id: try rumor.calculateId(),
-            pubkey: rumor.pubkey,
-            createdAt: Int64(rumor.createdAt.timeIntervalSince1970),
-            kind: rumor.kind,
-            tags: rumor.tags,
-            content: rumor.content,
-            sig: String(repeating: "0", count: 128) // Dummy signature
-        )
-        
-        return event
+        return try NIP59.unwrapAndOpen(giftWrapEvent, recipientKeyPair: recipientKey).rumor
     }
     
     // MARK: - Group Encryption
@@ -679,43 +633,6 @@ public actor EncryptionManager {
 private struct StoredKeyPair: Codable, Sendable {
     let privateKey: String
     let publicKey: String
-}
-
-/// Unsigned event (rumor) for NIP-59
-private struct Rumor: Codable, Sendable {
-    let pubkey: PublicKey
-    let createdAt: Date
-    let kind: Int
-    let tags: [[String]]
-    let content: String
-    
-    func calculateId() throws -> EventID {
-        // Calculate ID same as regular event but without signature
-        let serialized = [
-            0,
-            pubkey,
-            Int(createdAt.timeIntervalSince1970),
-            kind,
-            tags,
-            content
-        ] as [Any]
-        
-        let jsonData = try JSONSerialization.data(
-            withJSONObject: serialized,
-            options: [.sortedKeys, .withoutEscapingSlashes]
-        )
-        
-        let hash = NostrCrypto.sha256(jsonData)
-        return hash.hex
-    }
-    
-    enum CodingKeys: String, CodingKey {
-        case pubkey
-        case createdAt = "created_at"
-        case kind
-        case tags
-        case content
-    }
 }
 
 // MARK: - NostrCrypto Extensions

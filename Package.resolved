@@ -1,13 +1,13 @@
 {
-  "originHash" : "219f49106cee8abee7b49c07492bb679562076bdc1d27000adf914d13354ef95",
+  "originHash" : "a939700c7bdd244274b9ed1e06fa94cde26a332bdf8413f9f46447279b4995e8",
   "pins" : [
     {
       "identity" : "corenostr",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/SparrowTek/CoreNostr.git",
       "state" : {
-        "revision" : "d565087fda20ffc0a8839470b5452cf95442352f",
-        "version" : "3.0.3"
+        "revision" : "0e58bf9fdab687696ccb563e65273363e1ff8001",
+        "version" : "4.0.0"
       }
     },
     {

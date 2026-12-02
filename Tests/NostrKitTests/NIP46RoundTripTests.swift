@@ -34,34 +34,58 @@ struct NIP46RoundTripTests {
         func remove(key: String) async throws {
             store.removeValue(forKey: key)
         }
+
+        /// The keys something is stored under.
+        var storedKeys: Set<String> { Set(store.keys) }
     }
 
     struct Harness {
         let bus: NIP46RelayBus
         let signer: BunkerSigner
         let manager: RemoteSignerManager
+        let storage: InMemoryWalletStorage
         let userKeyPair: KeyPair
         let signerKeyPair: KeyPair
     }
 
     /// Builds a started signer and a fresh manager sharing one bus.
-    func makeHarness(configuration: BunkerConfiguration? = nil) async throws -> Harness {
+    ///
+    /// - Parameter substitute: Makes the signer sign something other than
+    ///   what it was asked to, for tests of what the client does about that.
+    func makeHarness(
+        configuration: BunkerConfiguration? = nil,
+        substitute: (@Sendable (NostrEvent) -> NostrEvent)? = nil
+    ) async throws -> Harness {
         let bus = NIP46RelayBus()
         let signerKeyPair = try KeyPair.generate()
         let userKeyPair = try KeyPair.generate()
 
+        let userKeys: any NIP46KeyProvider = if let substitute {
+            SubstitutingKeyProvider(keyPair: userKeyPair, substitute: substitute)
+        } else {
+            KeyPairKeyProvider(keyPair: userKeyPair)
+        }
+
         let signer = BunkerSigner(
             configuration: configuration ?? BunkerConfiguration(relays: ["wss://bus.test"]),
             signerKeys: KeyPairKeyProvider(keyPair: signerKeyPair),
-            userKeys: KeyPairKeyProvider(keyPair: userKeyPair),
+            userKeys: userKeys,
             sessionStore: nil,
             relayPool: bus
         )
         try await signer.start()
         #expect(await eventually { await bus.subscriptionCount >= 1 })
 
-        let manager = RemoteSignerManager(relayPool: bus, keychain: InMemoryWalletStorage())
-        return Harness(bus: bus, signer: signer, manager: manager, userKeyPair: userKeyPair, signerKeyPair: signerKeyPair)
+        let storage = InMemoryWalletStorage()
+        let manager = RemoteSignerManager(relayPool: bus, keychain: storage)
+        return Harness(
+            bus: bus,
+            signer: signer,
+            manager: manager,
+            storage: storage,
+            userKeyPair: userKeyPair,
+            signerKeyPair: signerKeyPair
+        )
     }
 
     /// Connects the manager to the signer via a freshly issued bunker URI.
@@ -272,5 +296,516 @@ struct NIP46RoundTripTests {
         try await harness.manager.reconnect()
         #expect(harness.manager.connectionState == .connected)
         #expect(try await harness.manager.ping())
+    }
+
+    // MARK: - Responses and when they arrive
+
+    @Test("a response that arrives before the request's publish has returned is still delivered")
+    func responseBeatsThePublish() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        harness.manager.requestTimeouts.automatic = 2
+
+        // The request reaches the signer at once, but its publish is still
+        // waiting to hear back — as it is whenever one relay of several is
+        // slow to acknowledge.
+        await harness.bus.holdAcknowledgements(taggedTo: harness.signerKeyPair.publicKey)
+
+        #expect(try await harness.manager.ping())
+        // The ping's publish was still waiting when its answer came. (The
+        // question about relays that follows every connect may be too.)
+        #expect(await harness.bus.heldAcknowledgementCount >= 1)
+        await harness.bus.releaseAcknowledgements()
+    }
+
+    @Test("a relay handing the client its own request back does not connect it to anything")
+    func reflectedRequestDoesNotConnect() async throws {
+        let bus = NIP46RelayBus()
+        let manager = RemoteSignerManager(relayPool: bus, keychain: InMemoryWalletStorage())
+        manager.requestTimeouts.automatic = 1
+
+        // No signer is listening for this key. The only thing that will come
+        // back is what the relay makes up.
+        let absentSigner = try KeyPair.generate()
+        let uri = "bunker://\(absentSigner.publicKey)?relay=wss://bus.test&secret=abc"
+
+        let hostileRelay = Task {
+            guard await eventually({ await !bus.published.isEmpty }),
+                  let request = await bus.published.first else { return }
+            // The client's own ciphertext, relabelled as coming from the
+            // signer. The client can decrypt it: both directions of a
+            // conversation share one key.
+            let forged: [String: Any] = [
+                "id": String(repeating: "ab", count: 32),
+                "pubkey": absentSigner.publicKey,
+                "created_at": Int(Date().timeIntervalSince1970),
+                "kind": EventKind.remoteSigningRequest.rawValue,
+                "tags": [["p", request.pubkey]],
+                "content": request.content,
+                "sig": String(repeating: "0", count: 128)
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: forged),
+                  let event = try? JSONDecoder().decode(NostrEvent.self, from: data) else { return }
+            await bus.injectIncoming(event)
+        }
+
+        await #expect(throws: NIP46.NIP46Error.self) {
+            try await manager.connect(bunkerURI: uri)
+        }
+        await hostileRelay.value
+
+        #expect(manager.connectionState != .connected)
+        #expect(manager.activeConnection == nil)
+    }
+
+    @Test("a signed event of another kind than the one requested is refused")
+    func substitutedKindIsRefused() async throws {
+        let harness = try await makeHarness { requested in
+            NostrEvent(pubkey: requested.pubkey, kind: 0, tags: requested.tags, content: requested.content)
+        }
+        try await connect(harness)
+        let clientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+        await harness.signer.setGrantedPermissions(["sign_event"], forClient: clientPubkey)
+
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await harness.manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "a note", tags: []))
+        }
+    }
+
+    @Test("a signed event from a key other than the user's is refused")
+    func substitutedAuthorIsRefused() async throws {
+        let impostor = try KeyPair.generate()
+        let harness = try await makeHarness { requested in
+            // Properly signed, by someone else: the provider signs with the
+            // user's key, so an event naming another author no longer
+            // verifies under either.
+            NostrEvent(pubkey: impostor.publicKey, kind: requested.kind, tags: requested.tags, content: requested.content)
+        }
+        try await connect(harness)
+        let clientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+        await harness.signer.setGrantedPermissions(["sign_event"], forClient: clientPubkey)
+
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await harness.manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "a note", tags: []))
+        }
+    }
+
+    // MARK: - Timeouts and cancellation
+
+    @Test("requests a person may have to approve wait longer than the ones a signer answers itself")
+    func timeoutsByMethod() {
+        let timeouts = RemoteSignerManager.RequestTimeouts(approval: 90, automatic: 30, authentication: 300)
+
+        for method in ["sign_event", "nip04_encrypt", "nip04_decrypt", "nip44_encrypt", "nip44_decrypt"] {
+            #expect(timeouts.timeout(forMethod: method) == 90)
+        }
+        for method in ["connect", "get_public_key", "ping", "logout", "something_new"] {
+            #expect(timeouts.timeout(forMethod: method) == 30)
+        }
+        // The default has to outlast the minute a signer keeps a prompt up.
+        #expect(RemoteSignerManager.RequestTimeouts().approval > BunkerConfiguration(relays: []).approvalTimeout)
+    }
+
+    @Test("a request the signer never answers fails with a timeout")
+    func unansweredRequestTimesOut() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        harness.manager.requestTimeouts.approval = 0.3
+
+        // No permission and nobody approving: the prompt just sits there.
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await harness.manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "unanswered", tags: []))
+        }
+        #expect(harness.manager.connectionState == .connected)
+    }
+
+    @Test("cancelling the caller ends the request instead of leaving it to time out")
+    func cancellationEndsTheRequest() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+
+        let manager = harness.manager
+        let signing = Task {
+            try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "cancelled", tags: []))
+        }
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 1 })
+
+        signing.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await signing.value
+        }
+    }
+
+    // MARK: - Auth challenges
+
+    /// A manager and a hand-played signer on one bus, with the manager's
+    /// `connect` already answered.
+    private func makeScriptedConnection(on bus: NIP46RelayBus = NIP46RelayBus()) async throws -> (
+        manager: RemoteSignerManager,
+        signer: ScriptedSigner,
+        userKeyPair: KeyPair,
+        clientPubkey: String
+    ) {
+        let signer = ScriptedSigner(bus: bus, keyPair: try KeyPair.generate())
+        try await signer.start()
+        let userKeyPair = try KeyPair.generate()
+        let manager = RemoteSignerManager(relayPool: bus, keychain: InMemoryWalletStorage())
+
+        async let connecting: Void = manager.connect(
+            bunkerURI: "bunker://\(signer.keyPair.publicKey)?relay=wss://bus.test&secret=abc"
+        )
+        let connect = try #require(try await signer.nextRequest())
+        try await signer.respond(.success(id: connect.request.id, result: "ack"), to: connect.clientPubkey)
+        let getPublicKey = try #require(try await signer.nextRequest())
+        try await signer.respond(
+            .success(id: getPublicKey.request.id, result: userKeyPair.publicKey),
+            to: getPublicKey.clientPubkey
+        )
+        try await connecting
+
+        // The question about relays that follows every connect is answered
+        // here, so that the next request a test sees is one it sent itself.
+        try await signer.declineRelaySwitch()
+
+        return (manager, signer, userKeyPair, connect.clientPubkey)
+    }
+
+    @Test("an auth challenge while connecting shows its URL, and the signer's real answer completes the connection")
+    func authChallengeWhileConnecting() async throws {
+        let bus = NIP46RelayBus()
+        let signer = ScriptedSigner(bus: bus, keyPair: try KeyPair.generate())
+        try await signer.start()
+        let userKeyPair = try KeyPair.generate()
+        let manager = RemoteSignerManager(relayPool: bus, keychain: InMemoryWalletStorage())
+        let authURL = try #require(URL(string: "https://signer.example.com/auth?session=1"))
+
+        async let connecting: Void = manager.connect(
+            bunkerURI: "bunker://\(signer.keyPair.publicKey)?relay=wss://bus.test&secret=abc"
+        )
+
+        // The signer wants the user to log in before it answers.
+        let connect = try #require(try await signer.nextRequest())
+        #expect(connect.request.method == "connect")
+        try await signer.respond(
+            .authChallenge(id: connect.request.id, url: authURL.absoluteString),
+            to: connect.clientPubkey
+        )
+        #expect(await eventually { await MainActor.run { manager.connectionState == .authRequired(authURL) } })
+
+        // Once they have, it answers the same request for real.
+        try await signer.respond(.success(id: connect.request.id, result: "ack"), to: connect.clientPubkey)
+        let getPublicKey = try #require(try await signer.nextRequest())
+        #expect(getPublicKey.request.method == "get_public_key")
+        try await signer.respond(
+            .success(id: getPublicKey.request.id, result: userKeyPair.publicKey),
+            to: getPublicKey.clientPubkey
+        )
+
+        try await connecting
+        #expect(manager.connectionState == .connected)
+        #expect(manager.userPublicKey == userKeyPair.publicKey)
+    }
+
+    @Test("an auth challenge on a later request gives way to the response, and the connection reads as connected again")
+    func authChallengeWhileConnected() async throws {
+        let (manager, signer, userKeyPair, clientPubkey) = try await makeScriptedConnection()
+        let authURL = try #require(URL(string: "https://signer.example.com/auth"))
+
+        async let encrypting = manager.nip44Encrypt(plaintext: "hello", recipientPubkey: userKeyPair.publicKey)
+        let request = try #require(try await signer.nextRequest())
+        try await signer.respond(.authChallenge(id: request.request.id, url: authURL.absoluteString), to: clientPubkey)
+        #expect(await eventually { await MainActor.run { manager.connectionState == .authRequired(authURL) } })
+
+        // Another request is not held up by the one waiting on the user.
+        async let pinging = manager.ping()
+        let ping = try #require(try await signer.nextRequest())
+        try await signer.respond(.success(id: ping.request.id, result: "pong"), to: clientPubkey)
+        #expect(try await pinging)
+
+        try await signer.respond(.success(id: request.request.id, result: "ciphertext"), to: clientPubkey)
+        #expect(try await encrypting == "ciphertext")
+        #expect(manager.connectionState == .connected)
+    }
+
+    @Test("a request that times out waiting on an auth challenge leaves the connection as it found it")
+    func authChallengeTimesOut() async throws {
+        let (manager, signer, userKeyPair, clientPubkey) = try await makeScriptedConnection()
+        manager.requestTimeouts.authentication = 0.3
+
+        let encrypting = Task {
+            try await manager.nip44Encrypt(plaintext: "hello", recipientPubkey: userKeyPair.publicKey)
+        }
+        let request = try #require(try await signer.nextRequest())
+        try await signer.respond(
+            .authChallenge(id: request.request.id, url: "https://signer.example.com/auth"),
+            to: clientPubkey
+        )
+
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await encrypting.value
+        }
+        #expect(manager.connectionState == .connected)
+    }
+
+    @Test("an auth challenge that does not name a web address is not passed on to the app", arguments: [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "tel:+15555550100",
+        "not a url"
+    ])
+    func authChallengeWithUnsafeURL(url: String) async throws {
+        let (manager, signer, userKeyPair, clientPubkey) = try await makeScriptedConnection()
+
+        async let encrypting = manager.nip44Encrypt(plaintext: "hello", recipientPubkey: userKeyPair.publicKey)
+        let request = try #require(try await signer.nextRequest())
+        try await signer.respond(.authChallenge(id: request.request.id, url: url), to: clientPubkey)
+
+        // The request goes on waiting for its answer, as if nothing was said.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(manager.connectionState == .connected)
+
+        try await signer.respond(.success(id: request.request.id, result: "ciphertext"), to: clientPubkey)
+        #expect(try await encrypting == "ciphertext")
+    }
+
+    // MARK: - Disconnecting, reconnecting, logging out
+
+    @Test("disconnect keeps the pairing, and reconnect brings the connection back")
+    func disconnectThenReconnect() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+
+        await harness.manager.disconnect()
+        #expect(harness.manager.connectionState == .disconnected)
+        #expect(harness.manager.activeConnection == nil)
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await harness.manager.ping()
+        }
+
+        // The bus is shared, so the signer was cut off with it. Let it settle.
+        await harness.bus.connectAll()
+        #expect(await eventually { await harness.bus.subscriptionCount >= 1 })
+
+        try await harness.manager.reconnect()
+        #expect(harness.manager.connectionState == .connected)
+        #expect(harness.manager.userPublicKey == harness.userKeyPair.publicKey)
+        #expect(try await harness.manager.ping())
+    }
+
+    @Test("a new manager resumes the saved pairing with reconnect")
+    func reconnectAtLaunch() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let clientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+
+        // The next launch: nothing in memory, the same Keychain.
+        let relaunched = RemoteSignerManager(relayPool: harness.bus, keychain: harness.storage)
+        try await relaunched.reconnect()
+
+        #expect(relaunched.connectionState == .connected)
+        #expect(relaunched.userPublicKey == harness.userKeyPair.publicKey)
+        #expect(try await relaunched.ping())
+        // Still the same client as far as the signer can tell.
+        #expect(await harness.signer.activeSessions().map(\.clientPubkey) == [clientPubkey])
+    }
+
+    @Test("logout forgets the pairing: nothing to reconnect to, and the next connection gets a new client key")
+    func logoutForgetsThePairing() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let firstClientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+        #expect(await !harness.storage.storedKeys.isEmpty)
+
+        try await harness.manager.logout()
+
+        #expect(harness.manager.connectionState == .disconnected)
+        #expect(harness.manager.activeConnection == nil)
+        #expect(harness.manager.userPublicKey == nil)
+        #expect(await harness.storage.storedKeys.isEmpty)
+        await #expect(throws: NIP46.NIP46Error.self) {
+            try await harness.manager.reconnect()
+        }
+
+        // The signer was told, and has let the session go.
+        #expect(await eventually { await harness.signer.activeSessions().isEmpty })
+
+        // Pairing again starts from nothing, as the spec requires.
+        await harness.bus.connectAll()
+        #expect(await eventually { await harness.bus.subscriptionCount >= 1 })
+        try await connect(harness)
+        let clientPubkeys = await harness.signer.activeSessions().map(\.clientPubkey)
+        #expect(clientPubkeys.count == 1)
+        #expect(!clientPubkeys.contains(firstClientPubkey))
+    }
+
+    // MARK: - What the client tells the signer, and the relays
+
+    @Test("connect passes the app's requested permissions and description on to the signer")
+    func connectSendsPermissionsAndMetadata() async throws {
+        let harness = try await makeHarness()
+        let uri = try await harness.signer.makeBunkerURI()
+
+        try await harness.manager.connect(
+            bunkerURI: uri,
+            permissions: [NIP46.Permission(method: .signEvent, kind: 1), NIP46.Permission(method: .nip44Encrypt)],
+            metadata: NIP46.ClientMetadata(
+                name: "Round Trip App",
+                url: "https://app.example.com",
+                image: "https://app.example.com/icon.png"
+            )
+        )
+
+        let session = try #require(await harness.signer.activeSessions().first)
+        #expect(session.name == "Round Trip App")
+        #expect(session.url == "https://app.example.com")
+        #expect(session.image == "https://app.example.com/icon.png")
+        #expect(session.requestedPermissions == ["sign_event:1", "nip44_encrypt"])
+        // Asked for, not granted: that is the user's to do.
+        #expect(session.grantedPermissions.isEmpty)
+    }
+
+    @Test("after connecting, the client asks the signer for its relays and moves to them")
+    func clientMovesToTheSignersRelays() async throws {
+        let bus = NIP46RelayBus()
+        let signer = ScriptedSigner(bus: bus, keyPair: try KeyPair.generate())
+        await signer.handRelaySwitchesToTheTest()
+        try await signer.start()
+        let userKeyPair = try KeyPair.generate()
+        let manager = RemoteSignerManager(relayPool: bus, keychain: InMemoryWalletStorage())
+
+        async let connecting: Void = manager.connect(
+            bunkerURI: "bunker://\(signer.keyPair.publicKey)?relay=wss://old-relay.test&secret=abc"
+        )
+        let connect = try #require(try await signer.nextRequest())
+        try await signer.respond(.success(id: connect.request.id, result: "ack"), to: connect.clientPubkey)
+        let getPublicKey = try #require(try await signer.nextRequest())
+        try await signer.respond(
+            .success(id: getPublicKey.request.id, result: userKeyPair.publicKey),
+            to: getPublicKey.clientPubkey
+        )
+        try await connecting
+        #expect(manager.activeConnection?.relays == ["wss://old-relay.test"])
+
+        // Nobody asked the manager to: it puts the question itself.
+        let question = try #require(try await signer.nextRequest())
+        #expect(question.request.method == "switch_relays")
+        #expect(question.request.params.isEmpty)
+        try await signer.respond(
+            .success(id: question.request.id, result: #"["wss://new-relay.test","wss://second-new-relay.test"]"#),
+            to: question.clientPubkey
+        )
+
+        #expect(await eventually {
+            await MainActor.run { manager.activeConnection?.relays == ["wss://new-relay.test", "wss://second-new-relay.test"] }
+        })
+        #expect(await bus.relayURLs == ["wss://new-relay.test", "wss://second-new-relay.test"])
+
+        // And the connection goes on working where it now is.
+        async let pinging = manager.ping()
+        let ping = try #require(try await signer.nextRequest())
+        try await signer.respond(.success(id: ping.request.id, result: "pong"), to: ping.clientPubkey)
+        #expect(try await pinging)
+    }
+
+    @Test("the client stays where it is when the signer has nothing to change", arguments: [
+        "null",
+        #"["wss://bus.test"]"#,
+        "[]",
+        "ack"
+    ])
+    func clientStaysWhenThereIsNothingToChange(answer: String) async throws {
+        let (manager, signer, _, clientPubkey) = try await makeScriptedConnection()
+        await signer.handRelaySwitchesToTheTest()
+
+        async let switching = manager.switchRelays()
+        let question = try #require(try await signer.nextRequest())
+        try await signer.respond(.success(id: question.request.id, result: answer), to: clientPubkey)
+
+        #expect(try await switching == false)
+        #expect(manager.activeConnection?.relays == ["wss://bus.test"])
+    }
+
+    @Test("the client does not move to relays it cannot reach")
+    func clientDoesNotMoveToUnreachableRelays() async throws {
+        let bus = NIP46RelayBus()
+        await bus.makeUnreachable("wss://dead-relay.test")
+        let (manager, signer, _, clientPubkey) = try await makeScriptedConnection(on: bus)
+        await signer.handRelaySwitchesToTheTest()
+
+        let switching = Task { try await manager.switchRelays() }
+        let question = try #require(try await signer.nextRequest())
+        try await signer.respond(
+            .success(id: question.request.id, result: #"["wss://dead-relay.test"]"#),
+            to: clientPubkey
+        )
+
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await switching.value
+        }
+        // Still on the relay that works, and still working.
+        #expect(manager.activeConnection?.relays == ["wss://bus.test"])
+        #expect(await bus.relayURLs == ["wss://bus.test"])
+        #expect(manager.connectionState == .connected)
+    }
+
+    @Test("a signer that does not know switch_relays leaves the connection as it is")
+    func signerWithoutRelaySwitching() async throws {
+        let (manager, signer, _, clientPubkey) = try await makeScriptedConnection()
+        await signer.handRelaySwitchesToTheTest()
+
+        let switching = Task { try await manager.switchRelays() }
+        let question = try #require(try await signer.nextRequest())
+        try await signer.respond(
+            .failure(id: question.request.id, error: "unsupported method: switch_relays"),
+            to: clientPubkey
+        )
+
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await switching.value
+        }
+        #expect(manager.activeConnection?.relays == ["wss://bus.test"])
+        #expect(manager.connectionState == .connected)
+    }
+
+    // MARK: - One client key per signer
+
+    @Test("pairing with a different signer uses a different client key")
+    func eachSignerSeesItsOwnClientKey() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let firstClientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+
+        // A second signer, same app, same Keychain.
+        let otherSigner = ScriptedSigner(bus: harness.bus, keyPair: try KeyPair.generate())
+        try await otherSigner.start()
+        let manager = harness.manager
+        let pairing = Task {
+            try await manager.connect(bunkerURI: "bunker://\(otherSigner.keyPair.publicKey)?relay=wss://bus.test")
+        }
+        let connectRequest = try #require(try await otherSigner.nextRequest())
+        #expect(connectRequest.clientPubkey != firstClientPubkey)
+        pairing.cancel()
+        _ = try? await pairing.value
+    }
+
+    @Test("a failed attempt to pair with another signer leaves the existing pairing usable")
+    func failedPairingKeepsTheStoredKey() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let clientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+
+        // Nobody answers for this key, so the attempt times out.
+        harness.manager.requestTimeouts.automatic = 0.3
+        let absentSigner = try KeyPair.generate().publicKey
+        await #expect(throws: NIP46.NIP46Error.self) {
+            try await harness.manager.connect(bunkerURI: "bunker://\(absentSigner)?relay=wss://bus.test")
+        }
+
+        // The next launch still finds the first pairing, key and all.
+        let relaunched = RemoteSignerManager(relayPool: harness.bus, keychain: harness.storage)
+        try await relaunched.reconnect()
+        #expect(relaunched.connectionState == .connected)
+        #expect(try await relaunched.ping())
+        #expect(await harness.signer.activeSessions().map(\.clientPubkey) == [clientPubkey])
     }
 }

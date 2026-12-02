@@ -22,8 +22,9 @@ import CoreNostr
 /// - **This actor**: transport, protocol correctness, replay protection,
 ///   secret lifecycle, sessions/permissions, response encryption.
 /// - **The host app**: key custody (via ``NIP46KeyProvider``), the approval
-///   UI (consume ``events``, call ``approve(requestID:)``/``deny(requestID:)``),
-///   and session persistence (via ``BunkerSessionStore``).
+///   UI (consume ``events``, call ``approve(requestID:)``/``deny(requestID:)``
+///   with the ``BunkerApprovalRequest/id`` of the prompt it showed), and
+///   session persistence (via ``BunkerSessionStore``).
 ///
 /// ## Example
 /// ```swift
@@ -54,13 +55,20 @@ public actor BunkerSigner {
     private let sessionStore: any BunkerSessionStore
     private let pool: any WalletRelayPool
 
-    /// Set when the pool is a concrete `RelayPool`, so NIP-42 auth can be
-    /// installed with the signer identity.
-    private let concretePool: RelayPool?
-
     // MARK: - State
 
-    private var running = false
+    private enum Lifecycle {
+        case stopped
+        /// `start()` is under way: stored state is loading and nothing is
+        /// listening yet.
+        case starting
+        case running
+    }
+
+    private var lifecycle = Lifecycle.stopped
+
+    private var running: Bool { lifecycle == .running }
+
     private var consumeTask: Task<Void, Never>?
     private var requestSubscriptionID: String?
 
@@ -84,14 +92,41 @@ public actor BunkerSigner {
         let scheme: NIP46EncryptionScheme
     }
 
-    private var pendingApprovals: [String: PendingApproval] = [:]
-    private var approvalTimeoutTasks: [String: Task<Void, Never>] = [:]
+    /// Requests awaiting the user's decision, by ``BunkerApprovalRequest/id``.
+    ///
+    /// Not by the id the client put on the request. Two clients are free to
+    /// pick the same one, and keyed that way the second request would take
+    /// the first one's place: the user would approve the prompt they were
+    /// shown and the signer would carry out the other.
+    private var pendingApprovals: [BunkerApprovalRequest.ID: PendingApproval] = [:]
+    private var approvalTimeoutTasks: [BunkerApprovalRequest.ID: Task<Void, Never>] = [:]
 
-    private let eventSubject = AsyncStream<BunkerSignerEvent>.makeStream()
+    /// Work finishing off requests away from the consume loop: carrying out
+    /// an operation, publishing a response. Tracked so that ``stop()`` can
+    /// let it finish before it takes the relays away.
+    private var requestTasks: [UUID: Task<Void, Never>] = [:]
 
-    /// Stream of signer events for the host app (single consumer).
+    /// What is left of the allowance of responses to clients without a
+    /// session. See ``BunkerConfiguration/maxUnknownClientResponsesPerMinute``.
+    private var unknownClientResponses: TokenBucket
+
+    private let eventBroadcaster = EventBroadcaster<BunkerSignerEvent>()
+
+    /// Signer events for the host app: approval prompts, connections, and
+    /// the outcomes of requests.
+    ///
+    /// Each read of this property returns a new stream, and every stream
+    /// receives every event from then on. A stream ends when its consumer
+    /// stops reading it; that takes nothing away from the others, or from a
+    /// stream read later. Events raised while nothing is reading are held and
+    /// delivered to the next stream, so it is safe to start the signer first
+    /// and read its events second.
+    ///
+    /// A consumer that starts late has still missed the prompts delivered to
+    /// an earlier one. ``pendingApprovalRequests()`` returns those that are
+    /// still waiting.
     public nonisolated var events: AsyncStream<BunkerSignerEvent> {
-        eventSubject.stream
+        eventBroadcaster.makeStream()
     }
 
     // MARK: - Initialization
@@ -120,7 +155,7 @@ public actor BunkerSigner {
         self.userKeys = userKeys ?? signerKeys
         self.sessionStore = sessionStore ?? InMemoryBunkerSessionStore()
         self.pool = pool
-        self.concretePool = pool
+        self.unknownClientResponses = TokenBucket(perMinute: configuration.maxUnknownClientResponsesPerMinute)
     }
 
     /// Test seam: run the signer over any `WalletRelayPool` conformance
@@ -137,7 +172,7 @@ public actor BunkerSigner {
         self.userKeys = userKeys ?? signerKeys
         self.sessionStore = sessionStore ?? InMemoryBunkerSessionStore()
         self.pool = relayPool
-        self.concretePool = relayPool as? RelayPool
+        self.unknownClientResponses = TokenBucket(perMinute: configuration.maxUnknownClientResponsesPerMinute)
     }
 
     deinit {
@@ -147,7 +182,7 @@ public actor BunkerSigner {
         for task in approvalTimeoutTasks.values {
             task.cancel()
         }
-        eventSubject.continuation.finish()
+        eventBroadcaster.finish()
     }
 
     // MARK: - Lifecycle
@@ -159,12 +194,23 @@ public actor BunkerSigner {
     /// Safe to call while offline — the subscription attaches as relays come
     /// up and survives reconnects.
     public func start() async throws {
-        guard !running else { return }
+        guard lifecycle == .stopped else { return }
         guard !configuration.relays.isEmpty else {
             throw BunkerSignerError.noRelaysConfigured
         }
 
-        let signerPubkey = try await signerKeys.publicKey()
+        // Claimed before the first suspension: a second call arriving while
+        // this one is still loading returns above instead of starting a
+        // second listener.
+        lifecycle = .starting
+
+        let signerPubkey: String
+        do {
+            signerPubkey = try await signerKeys.publicKey()
+        } catch {
+            lifecycle = .stopped
+            throw error
+        }
 
         if let stored = try? await sessionStore.loadSessions() {
             sessions = Dictionary(stored.map { ($0.clientPubkey, $0) }, uniquingKeysWith: { _, newest in newest })
@@ -172,21 +218,35 @@ public actor BunkerSigner {
 
         await installAuthenticator()
 
-        for relay in configuration.relays {
+        let relays = listeningRelays
+        for relay in relays {
             do {
                 try await pool.addRelay(url: relay)
             } catch {
                 nip46Logger.warning("Skipping invalid bunker relay \(relay): \(error.localizedDescription)")
             }
         }
+
+        // Listen first, connect second. The subscription attaches to each
+        // relay as it comes up, so nothing is gained by waiting for the
+        // dials — and a relay that is down takes its whole timeout to say
+        // so, during which the signer would be deaf on the relays that
+        // connected at once.
+        lifecycle = .running
+        startConsumeLoop(signerPubkey: signerPubkey)
         await pool.connectAll()
 
-        running = true
-        startConsumeLoop(signerPubkey: signerPubkey)
+        // `stop()` may have run while the relays were being dialed. Its
+        // disconnect came too early for the connections those dials have
+        // made since.
+        guard running else {
+            await pool.disconnectAll()
+            return
+        }
 
         nip46Logger.info("Bunker signer started", metadata: LogMetadata([
             "signer": signerPubkey.prefix(8).description,
-            "relays": String(configuration.relays.count),
+            "relays": String(relays.count),
             "sessions": String(sessions.count)
         ]))
     }
@@ -196,7 +256,7 @@ public actor BunkerSigner {
     /// and relays disconnect.
     public func stop() async {
         guard running else { return }
-        running = false
+        lifecycle = .stopped
 
         consumeTask?.cancel()
         consumeTask = nil
@@ -209,12 +269,17 @@ public actor BunkerSigner {
         // Answer before tearing the relays down.
         let pending = pendingApprovals
         pendingApprovals.removeAll()
-        for (id, approval) in pending {
+        for approval in pending.values {
             await sendResponse(
-                .failure(id: id, error: "signer stopped"),
+                .failure(id: approval.request.clientRequestID, error: "signer stopped"),
                 to: approval.request.clientPubkey,
                 scheme: approval.scheme
             )
+        }
+
+        // And let the answers already on their way get out.
+        for task in requestTasks.values {
+            await task.value
         }
 
         if let requestSubscriptionID {
@@ -265,6 +330,12 @@ public actor BunkerSigner {
     /// perms) in your UI and only call this after the user confirms.
     ///
     /// - Returns: The established session.
+    /// - Throws: ``BunkerSignerError/clientUnreachable`` if none of the
+    ///   relays the client listens on could be connected to, and
+    ///   ``BunkerSignerError/publishFailed`` if the connect response could
+    ///   not be delivered to one. Either way no session is left behind: the
+    ///   client never heard the answer, so on its side there is no
+    ///   connection.
     @discardableResult
     public func connect(toClient uriString: String) async throws -> BunkerClientSession {
         guard running else { throw BunkerSignerError.notRunning }
@@ -282,28 +353,46 @@ public actor BunkerSigner {
         }
         await pool.connectAll()
 
+        // The client hears nothing that is not sent to one of its own relays.
+        guard await !pool.connectedRelayURLs.isDisjoint(with: uri.relays) else {
+            throw BunkerSignerError.clientUnreachable
+        }
+
         let permissions = uri.permissions.map { NIP46.parsePermissions($0).map { $0.toString() } } ?? []
+        let metadata = NIP46.ClientMetadata(name: uri.name, url: uri.url, image: uri.image).fitForDisplay
         var session = BunkerClientSession(
             clientPubkey: uri.clientPubkey,
             grantedPermissions: permissions,
             requestedPermissions: permissions,
-            name: uri.name,
-            url: uri.url
+            name: metadata.name,
+            url: metadata.url,
+            image: metadata.image,
+            // Kept with the session, so the next `start()` listens here too.
+            relays: uri.relays.uniqued()
         )
-        if let existing = sessions[uri.clientPubkey] {
-            session.grantedPermissions = Array(Set(existing.grantedPermissions + permissions))
+        let previous = sessions[uri.clientPubkey]
+        if let previous {
+            session.grantedPermissions = Array(Set(previous.grantedPermissions + permissions))
         }
+
+        // In place before the response goes out: the client's first request
+        // can come straight back, and has to find a session.
         sessions[uri.clientPubkey] = session
         await persistSessions()
 
         // Spec: the signer sends a `connect` *response* whose result is the
         // URI secret; the client validates the echo. There is no request, so
         // the response id is fresh.
-        await sendResponse(
+        let delivered = await sendResponse(
             .success(id: UUID().uuidString, result: uri.secret),
             to: uri.clientPubkey,
             scheme: .nip44
         )
+        guard delivered else {
+            sessions[uri.clientPubkey] = previous
+            await persistSessions()
+            throw BunkerSignerError.publishFailed
+        }
 
         emit(.clientConnected(session))
         return session
@@ -314,6 +403,7 @@ public actor BunkerSigner {
     /// Approves a pending request: the operation is performed and its
     /// response published to the client.
     ///
+    /// - Parameter requestID: The ``BunkerApprovalRequest/id`` of the request.
     /// - Throws: ``BunkerSignerError/unknownRequest(_:)`` if the id is not
     ///   pending (already decided, timed out, or never existed). Operation
     ///   failures are reported to the client and surfaced via ``events``,
@@ -328,15 +418,29 @@ public actor BunkerSigner {
 
     /// Denies a pending request; the client receives an error response.
     /// Unknown ids are ignored (the request may have just timed out).
+    ///
+    /// - Parameter requestID: The ``BunkerApprovalRequest/id`` of the request.
     public func deny(requestID: String) async {
         guard let pending = pendingApprovals.removeValue(forKey: requestID) else { return }
         cancelApprovalTimeout(for: requestID)
         await sendResponse(
-            .failure(id: requestID, error: "user rejected the request"),
+            .failure(id: pending.request.clientRequestID, error: "user rejected the request"),
             to: pending.request.clientPubkey,
             scheme: pending.scheme
         )
         emit(.requestDenied(requestID: requestID, clientPubkey: pending.request.clientPubkey))
+    }
+
+    /// The requests still waiting for a decision, oldest first.
+    ///
+    /// Each was announced once, through ``events``, to whoever was reading at
+    /// the time. An app that begins reading later — a rebuilt screen, a
+    /// replaced consumer — asks here for what it missed, so those prompts are
+    /// shown instead of running out their timeout unseen.
+    public func pendingApprovalRequests() -> [BunkerApprovalRequest] {
+        pendingApprovals.values
+            .map(\.request)
+            .sorted { $0.receivedAt < $1.receivedAt }
     }
 
     // MARK: - Session Management
@@ -355,10 +459,35 @@ public actor BunkerSigner {
     }
 
     /// Removes a client session. The client's future requests are refused
-    /// until it connects again.
+    /// until it connects again, and those of its requests still waiting for
+    /// a decision are refused now.
     public func revokeSession(clientPubkey: String) async {
         guard sessions.removeValue(forKey: clientPubkey) != nil else { return }
         await persistSessions()
+        cancelPendingApprovals(ofClient: clientPubkey, answering: "unauthorized")
+    }
+
+    /// Withdraws every request of `clientPubkey` that is waiting for the
+    /// user's decision, once the session they were made under is gone. A
+    /// prompt left standing could still be approved, and would then be
+    /// carried out for a client that is no longer connected.
+    ///
+    /// - Parameter error: What to tell the client about each one, or `nil`
+    ///   to tell it nothing — it ended the session itself and is not
+    ///   waiting for an answer.
+    private func cancelPendingApprovals(ofClient clientPubkey: String, answering error: String?) {
+        for (id, pending) in pendingApprovals where pending.request.clientPubkey == clientPubkey {
+            pendingApprovals[id] = nil
+            cancelApprovalTimeout(for: id)
+            if let error {
+                respond(
+                    .failure(id: pending.request.clientRequestID, error: error),
+                    to: clientPubkey,
+                    scheme: pending.scheme
+                )
+            }
+            emit(.requestDenied(requestID: id, clientPubkey: clientPubkey))
+        }
     }
 
     // MARK: - Consume Loop
@@ -426,11 +555,16 @@ public actor BunkerSigner {
         guard event.kind == EventKind.remoteSigningRequest.rawValue else { return }
 
         // 2. Authentic: reject forged envelopes before any crypto.
-        guard (try? CoreNostr.verifyEvent(event)) == true else { return }
+        guard (try? KeyPair.verifyEvent(event)) == true else { return }
 
-        // 3. Fresh: stale events are relay backlog or replays.
+        // 3. Fresh: stale events are relay backlog or replays. A client
+        //    whose clock is off lands here too, and from its side looks like
+        //    a signer that never answers — hence the log line.
         let age = Date().timeIntervalSince1970 - Double(event.createdAt)
-        guard age < configuration.maxEventAge, age > -configuration.maxClockSkew else { return }
+        guard age < configuration.maxEventAge, age > -configuration.maxClockSkew else {
+            nip46Logger.info("Dropping a request from \(event.pubkey.prefix(8)) dated \(Int(age))s ago, outside the accepted window")
+            return
+        }
 
         // 4. Not a duplicate delivery.
         guard processedEventIDs.insert(event.id) else { return }
@@ -453,6 +587,9 @@ public actor BunkerSigner {
             return
         }
 
+        // The signer may have been stopped while the key service was at work.
+        guard running else { return }
+
         // 6. Decode the JSON-RPC request. No id → nothing to respond to.
         guard let data = plaintext.data(using: .utf8),
               let request = try? JSONDecoder().decode(NIP46.Request.self, from: data) else {
@@ -467,7 +604,7 @@ public actor BunkerSigner {
         touchSession(clientPubkey, scheme: scheme)
 
         guard let method = NIP46.Method(rawValue: request.method) else {
-            await sendResponse(
+            respond(
                 .failure(id: request.id, error: "unsupported method: \(request.method)"),
                 to: clientPubkey,
                 scheme: scheme
@@ -481,9 +618,13 @@ public actor BunkerSigner {
         case .getPublicKey:
             await handleGetPublicKey(request, from: clientPubkey, scheme: scheme)
         case .ping:
-            await sendResponse(.success(id: request.id, result: "pong"), to: clientPubkey, scheme: scheme)
+            respond(.success(id: request.id, result: "pong"), to: clientPubkey, scheme: scheme)
+        case .switchRelays:
+            handleSwitchRelays(request, from: clientPubkey, scheme: scheme)
+        case .logout:
+            await handleLogout(request, from: clientPubkey, scheme: scheme)
         case .signEvent, .nip04Encrypt, .nip04Decrypt, .nip44Encrypt, .nip44Decrypt:
-            await handleOperation(request, method: method, from: clientPubkey, scheme: scheme)
+            handleOperation(request, method: method, from: clientPubkey, scheme: scheme)
         }
     }
 
@@ -517,7 +658,7 @@ public actor BunkerSigner {
         }
 
         guard accepted else {
-            await sendResponse(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
             return
         }
 
@@ -530,12 +671,22 @@ public actor BunkerSigner {
             ? NIP46.parsePermissions(request.params[2]).map { $0.toString() }
             : []
 
+        // What the client says about itself. A `bunker://` URI names no
+        // client, so this is all there is to label the connection with —
+        // and a label is all it is.
+        let metadata = request.params.count > 3
+            ? NIP46.ClientMetadata(connectParameter: request.params[3])?.fitForDisplay
+            : nil
+
         if var existing = sessions[clientPubkey] {
             existing.lastActivityAt = Date()
             existing.preferredScheme = scheme
             if !requested.isEmpty {
                 existing.requestedPermissions = requested
             }
+            existing.name = metadata?.name ?? existing.name
+            existing.url = metadata?.url ?? existing.url
+            existing.image = metadata?.image ?? existing.image
             sessions[clientPubkey] = existing
             await persistSessions()
             emit(.clientReconnected(existing))
@@ -547,6 +698,9 @@ public actor BunkerSigner {
                 clientPubkey: clientPubkey,
                 grantedPermissions: [],
                 requestedPermissions: requested,
+                name: metadata?.name,
+                url: metadata?.url,
+                image: metadata?.image,
                 preferredScheme: scheme
             )
             sessions[clientPubkey] = session
@@ -554,26 +708,63 @@ public actor BunkerSigner {
             emit(.clientConnected(session))
         }
 
-        await sendResponse(.success(id: request.id, result: "ack"), to: clientPubkey, scheme: scheme)
+        respond(.success(id: request.id, result: "ack"), to: clientPubkey, scheme: scheme)
     }
 
     private func handleGetPublicKey(_ request: NIP46.Request, from clientPubkey: String, scheme: NIP46EncryptionScheme) async {
         if configuration.requireSessionForPublicKey && sessions[clientPubkey] == nil {
-            await sendResponse(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
             return
         }
 
         do {
             let userPubkey = try await userKeys.publicKey()
-            await sendResponse(.success(id: request.id, result: userPubkey), to: clientPubkey, scheme: scheme)
+            respond(.success(id: request.id, result: userPubkey), to: clientPubkey, scheme: scheme)
         } catch {
-            await sendResponse(.failure(id: request.id, error: "internal error"), to: clientPubkey, scheme: scheme)
+            respond(.failure(id: request.id, error: "internal error"), to: clientPubkey, scheme: scheme)
         }
     }
 
-    private func handleOperation(_ request: NIP46.Request, method: NIP46.Method, from clientPubkey: String, scheme: NIP46EncryptionScheme) async {
+    /// Tells a client which relays to use from now on.
+    ///
+    /// The answer is always the signer's own relays. They are where it wants
+    /// every client to be: a client that connected with `nostrconnect://`
+    /// chose relays the signer never picked, and one paired through an old
+    /// `bunker://` URI may still be using relays the signer has since moved
+    /// away from. A client already on them changes nothing.
+    private func handleSwitchRelays(_ request: NIP46.Request, from clientPubkey: String, scheme: NIP46EncryptionScheme) {
+        guard sessions[clientPubkey] != nil else {
+            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            return
+        }
+
+        guard let relays = try? NIP46.switchRelaysResult(configuration.relays) else {
+            respond(.failure(id: request.id, error: "internal error"), to: clientPubkey, scheme: scheme)
+            return
+        }
+        respond(.success(id: request.id, result: relays), to: clientPubkey, scheme: scheme)
+    }
+
+    /// Ends a client's session at its own request.
+    private func handleLogout(_ request: NIP46.Request, from clientPubkey: String, scheme: NIP46EncryptionScheme) async {
         guard let session = sessions[clientPubkey] else {
-            await sendResponse(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            return
+        }
+
+        // Acknowledged before the session goes, as the spec asks — and while
+        // the client is still one the signer answers without counting.
+        respond(.success(id: request.id, result: "ack"), to: clientPubkey, scheme: scheme)
+
+        sessions[clientPubkey] = nil
+        await persistSessions()
+        cancelPendingApprovals(ofClient: clientPubkey, answering: nil)
+        emit(.clientLoggedOut(session))
+    }
+
+    private func handleOperation(_ request: NIP46.Request, method: NIP46.Method, from clientPubkey: String, scheme: NIP46EncryptionScheme) {
+        guard let session = sessions[clientPubkey] else {
+            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
             return
         }
 
@@ -585,7 +776,7 @@ public actor BunkerSigner {
             guard let json = request.params.first,
                   let data = json.data(using: .utf8),
                   let decoded = try? JSONDecoder().decode(NIP46.UnsignedEvent.self, from: data) else {
-                await sendResponse(
+                respond(
                     .failure(id: request.id, error: "invalid sign_event params: expected {kind, content, tags, created_at}"),
                     to: clientPubkey,
                     scheme: scheme
@@ -594,8 +785,8 @@ public actor BunkerSigner {
             }
             unsignedEvent = decoded
         } else {
-            guard request.params.count >= 2, Self.isHex64(request.params[0]) else {
-                await sendResponse(
+            guard request.params.count >= 2, Validation.isValidPublicKey(request.params[0]) else {
+                respond(
                     .failure(id: request.id, error: "invalid params: expected [pubkey, payload]"),
                     to: clientPubkey,
                     scheme: scheme
@@ -605,7 +796,8 @@ public actor BunkerSigner {
         }
 
         let approval = BunkerApprovalRequest(
-            id: request.id,
+            id: UUID().uuidString,
+            clientRequestID: request.id,
             clientPubkey: clientPubkey,
             clientName: session.name,
             method: method,
@@ -616,12 +808,27 @@ public actor BunkerSigner {
 
         if configuration.autoApproveGrantedPermissions,
            session.hasPermission(for: method, eventKind: unsignedEvent?.kind) {
-            await perform(approval, scheme: scheme)
+            // Off the consume loop for the same reason responses are: signing
+            // goes through the app's key service, which may take its time.
+            finishOutsideConsumeLoop {
+                await self.perform(approval, scheme: scheme)
+            }
             return
         }
 
-        pendingApprovals[request.id] = PendingApproval(request: approval, scheme: scheme)
-        startApprovalTimeout(for: request.id)
+        // One client gets only so many prompts on screen at a time.
+        let waiting = pendingApprovals.values.count { $0.request.clientPubkey == clientPubkey }
+        guard waiting < configuration.maxPendingApprovalsPerClient else {
+            respond(
+                .failure(id: request.id, error: "too many requests awaiting approval"),
+                to: clientPubkey,
+                scheme: scheme
+            )
+            return
+        }
+
+        pendingApprovals[approval.id] = PendingApproval(request: approval, scheme: scheme)
+        startApprovalTimeout(for: approval.id)
         emit(.approvalRequired(approval))
     }
 
@@ -649,16 +856,16 @@ public actor BunkerSigner {
                 default:
                     result = try await userKeys.nip44Decrypt(ciphertext: payload, peerPublicKey: peer)
                 }
-            case .connect, .getPublicKey, .ping:
+            case .connect, .getPublicKey, .ping, .switchRelays, .logout:
                 // Never queued for approval; unreachable by construction.
                 throw BunkerSignerError.unknownRequest(request.id)
             }
 
             touchSession(request.clientPubkey, scheme: scheme)
-            await sendResponse(.success(id: request.id, result: result), to: request.clientPubkey, scheme: scheme)
+            await sendResponse(.success(id: request.clientRequestID, result: result), to: request.clientPubkey, scheme: scheme)
             emit(.requestCompleted(requestID: request.id, clientPubkey: request.clientPubkey, method: request.method))
         } catch {
-            await sendResponse(.failure(id: request.id, error: "operation failed"), to: request.clientPubkey, scheme: scheme)
+            await sendResponse(.failure(id: request.clientRequestID, error: "operation failed"), to: request.clientPubkey, scheme: scheme)
             emit(.requestFailed(requestID: request.id, clientPubkey: request.clientPubkey, reason: error.localizedDescription))
         }
     }
@@ -687,7 +894,42 @@ public actor BunkerSigner {
 
     // MARK: - Responses
 
-    private func sendResponse(_ response: NIP46.Response, to clientPubkey: String, scheme: NIP46EncryptionScheme) async {
+    /// Sends a response without making the caller wait for it to be
+    /// published.
+    ///
+    /// The consume loop answers through this. Requests are taken one at a
+    /// time, in order, so that a client's `connect` is settled before its
+    /// next request is looked at — which also means that anything the loop
+    /// waits on holds up every client behind it. Publishing is such a wait:
+    /// a relay may take seconds to acknowledge, or need retrying.
+    ///
+    /// A client without a session is answered only as often as
+    /// ``BunkerConfiguration/maxUnknownClientResponsesPerMinute`` allows.
+    private func respond(_ response: NIP46.Response, to clientPubkey: String, scheme: NIP46EncryptionScheme) {
+        if sessions[clientPubkey] == nil, !unknownClientResponses.consume() {
+            return
+        }
+
+        finishOutsideConsumeLoop {
+            await self.sendResponse(response, to: clientPubkey, scheme: scheme)
+        }
+    }
+
+    /// Runs `work` in a task of its own, kept track of until it finishes.
+    private func finishOutsideConsumeLoop(_ work: @escaping @Sendable () async -> Void) {
+        let id = UUID()
+        requestTasks[id] = Task {
+            await work()
+            requestTasks[id] = nil
+        }
+    }
+
+    /// Encrypts, signs and publishes a response, retrying the publish.
+    ///
+    /// - Returns: Whether a relay took it. When none did, the failure has
+    ///   already been reported through ``events``.
+    @discardableResult
+    private func sendResponse(_ response: NIP46.Response, to clientPubkey: String, scheme: NIP46EncryptionScheme) async -> Bool {
         do {
             let data = try JSONEncoder().encode(response)
             guard let json = String(data: data, encoding: .utf8) else {
@@ -713,16 +955,20 @@ public actor BunkerSigner {
             let event = try await signerKeys.signEvent(unsigned)
 
             try await publishWithRetry(event)
+            return true
         } catch {
             nip46Logger.error("Failed to send NIP-46 response", error: error)
             emit(.responsePublishFailed(requestID: response.id, clientPubkey: clientPubkey))
+            return false
         }
     }
 
     private func publishWithRetry(_ event: NostrEvent) async throws {
         let attempts = max(1, configuration.responsePublishAttempts)
         for attempt in 1...attempts {
-            let results = await pool.publish(event)
+            // One relay taking the response is enough for it to reach the
+            // client; waiting on the others would only delay the next step.
+            let results = await pool.publish(event, until: .firstAcceptance)
             if results.contains(where: { $0.success }) { return }
             if attempt < attempts {
                 try? await Task.sleep(for: .seconds(Double(attempt)))
@@ -749,7 +995,7 @@ public actor BunkerSigner {
         approvalTimeoutTasks.removeValue(forKey: requestID)
         guard let pending = pendingApprovals.removeValue(forKey: requestID) else { return }
         await sendResponse(
-            .failure(id: requestID, error: "request timed out"),
+            .failure(id: pending.request.clientRequestID, error: "request timed out"),
             to: pending.request.clientPubkey,
             scheme: pending.scheme
         )
@@ -757,6 +1003,14 @@ public actor BunkerSigner {
     }
 
     // MARK: - Helpers
+
+    /// Everywhere the signer has to listen: its own relays, and the ones
+    /// each connected client named for itself. A `nostrconnect://` client
+    /// publishes its requests to its own relays, and goes on doing so after
+    /// the signer has restarted.
+    private var listeningRelays: [String] {
+        (configuration.relays + sessions.values.flatMap(\.relays)).uniqued()
+    }
 
     private func touchSession(_ clientPubkey: String, scheme: NIP46EncryptionScheme) {
         guard var session = sessions[clientPubkey] else { return }
@@ -776,9 +1030,8 @@ public actor BunkerSigner {
     /// Answers relay AUTH challenges with the signer identity. Several
     /// NIP-46 relays gate kind-24133 REQs behind NIP-42.
     private func installAuthenticator() async {
-        guard let concretePool else { return }
         let signerKeys = self.signerKeys
-        await concretePool.setAuthenticator { challenge in
+        await pool.setAuthenticator { challenge in
             let unsigned = NostrEvent(
                 pubkey: try await signerKeys.publicKey(),
                 kind: EventKind.clientAuthentication.rawValue,
@@ -797,7 +1050,7 @@ public actor BunkerSigner {
     }
 
     private func emit(_ event: BunkerSignerEvent) {
-        eventSubject.continuation.yield(event)
+        eventBroadcaster.send(event)
     }
 
     private static func generateSecret() -> String {
@@ -806,8 +1059,32 @@ public actor BunkerSigner {
             .map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }
             .joined()
     }
+}
 
-    private static func isHex64(_ value: String) -> Bool {
-        value.count == 64 && value.allSatisfy { $0.isHexDigit }
+private extension NIP46.ClientMetadata {
+    /// The metadata cut down to what is fit to put in front of the user:
+    /// each field trimmed, empty ones dropped, and any that is longer than a
+    /// label or a URL has reason to be left out altogether. The client wrote
+    /// all of it, and nothing checks any of it.
+    var fitForDisplay: NIP46.ClientMetadata {
+        func field(_ value: String?, atMost limit: Int) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty, trimmed.count <= limit else { return nil }
+            return trimmed
+        }
+
+        return NIP46.ClientMetadata(
+            name: field(name, atMost: 100),
+            url: field(url, atMost: 2_048),
+            image: field(image, atMost: 2_048)
+        )
+    }
+}
+
+private extension Sequence where Element: Hashable {
+    /// The elements with repeats removed, each kept where it first appears.
+    func uniqued() -> [Element] {
+        var seen = Set<Element>()
+        return filter { seen.insert($0).inserted }
     }
 }

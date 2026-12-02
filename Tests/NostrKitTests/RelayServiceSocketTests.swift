@@ -189,7 +189,342 @@ struct RelayServiceSocketTests {
         await service.disconnect()
     }
 
+    @Test("a challenge that arrived before there was an authenticator can be answered afterwards")
+    func authenticateAnswersTheStandingChallenge() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let service = RelayService(url: url, pingInterval: 0)
+        try await service.connect()
+        #expect(await eventually { server.acceptedConnectionCount == 1 })
+
+        // Nothing to answer with, and then nothing to answer.
+        await #expect(throws: RelayServiceError.self) {
+            try await service.authenticate()
+        }
+        let keyPair = try KeyPair.generate()
+        await service.setAuthenticator { challenge in
+            try CoreNostr.authenticate(challenge: challenge, keyPair: keyPair)
+        }
+        #expect(try await service.authenticate() == false)
+        #expect(server.receivedFrames.isEmpty)
+
+        // The relay asks while the service has no authenticator…
+        await service.setAuthenticator(nil)
+        server.send(#"["AUTH","asked-early"]"#)
+        #expect(await eventually(timeout: 5) {
+            if case .authenticationRequired = await service.authenticationStatus { true } else { false }
+        })
+        #expect(server.receivedFrames.isEmpty)
+
+        // …and is answered once it has one. The challenge is good for as
+        // long as the connection it came in on.
+        await service.setAuthenticator { challenge in
+            try CoreNostr.authenticate(challenge: challenge, keyPair: keyPair)
+        }
+        #expect(try await service.authenticate() == true)
+        #expect(await eventually(timeout: 5) { !server.receivedFrames.isEmpty })
+
+        let authEvent = try event(in: try #require(server.receivedFrames.first), verb: "AUTH")
+        #expect(authEvent.tags.contains(["challenge", "asked-early"]))
+        #expect(authEvent.pubkey == keyPair.publicKey)
+
+        await service.disconnect()
+    }
+
+    // MARK: - Who answers a relay's challenge
+
+    /// The AUTH event a client has sent `server`, once it has sent one.
+    private func authEvent(receivedBy server: LoopbackRelayServer) async throws -> NostrEvent {
+        #expect(await eventually(timeout: 5) { server.receivedFrames.contains { $0.hasPrefix(#"["AUTH","#) } })
+        let frame = try #require(server.receivedFrames.first { $0.hasPrefix(#"["AUTH","#) })
+        return try event(in: frame, verb: "AUTH")
+    }
+
+    @Test("a signer answers a relay's AUTH challenge with its signer key")
+    func signerAuthenticatesToRelays() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let signerKeyPair = try KeyPair.generate()
+        let signer = BunkerSigner(
+            configuration: BunkerConfiguration(relays: [url]),
+            signerKeys: KeyPairKeyProvider(keyPair: signerKeyPair)
+        )
+        try await signer.start()
+        #expect(await eventually(timeout: 5) { server.acceptedConnectionCount == 1 })
+
+        server.send(#"["AUTH","who-are-you"]"#)
+        let auth = try await authEvent(receivedBy: server)
+
+        #expect(auth.pubkey == signerKeyPair.publicKey)
+        #expect(auth.tags.contains(["challenge", "who-are-you"]))
+        #expect(try KeyPair.verifyEvent(auth))
+
+        await signer.stop()
+    }
+
+    @MainActor
+    @Test("a remote-signing client answers a relay's AUTH challenge with its client key")
+    func remoteSignerClientAuthenticatesToRelays() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let manager = RemoteSignerManager(
+            relayPool: NostrKit.RelayPool(),
+            keychain: NIP46RoundTripTests.InMemoryWalletStorage()
+        )
+        // No signer is there to answer; the request it sends is what shows
+        // which key the client is using.
+        let signerPubkey = try KeyPair.generate().publicKey
+        let connecting = Task {
+            try await manager.connect(bunkerURI: "bunker://\(signerPubkey)?relay=\(url)")
+        }
+        defer { connecting.cancel() }
+
+        #expect(await eventually(timeout: 5) { server.receivedFrames.contains { $0.hasPrefix(#"["EVENT","#) } })
+        let requestFrame = try #require(server.receivedFrames.first { $0.hasPrefix(#"["EVENT","#) })
+        let request = try event(in: requestFrame, verb: "EVENT")
+
+        server.send(#"["AUTH","who-are-you"]"#)
+        let auth = try await authEvent(receivedBy: server)
+
+        #expect(auth.pubkey == request.pubkey)
+        #expect(auth.tags.contains(["challenge", "who-are-you"]))
+        #expect(try KeyPair.verifyEvent(auth))
+    }
+
+    @MainActor
+    @Test("a wallet client answers a relay's AUTH challenge with its connection's client key")
+    func walletClientAuthenticatesToRelays() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let clientKeyPair = try KeyPair.generate()
+        let connection = WalletConnectManager.WalletConnection(uri: NWCConnectionURI(
+            walletPubkey: try KeyPair.generate().publicKey,
+            relays: [url],
+            secret: clientKeyPair.privateKey
+        ))
+        let manager = WalletConnectManager(
+            relayPool: NostrKit.RelayPool(),
+            keychain: NIP47IntegrationTests.InMemoryWalletStorage(),
+            seedConnections: [connection],
+            activeConnectionId: connection.id
+        )
+        try await manager.reconnect()
+        #expect(await eventually(timeout: 5) { server.acceptedConnectionCount == 1 })
+
+        server.send(#"["AUTH","who-are-you"]"#)
+        let auth = try await authEvent(receivedBy: server)
+
+        #expect(auth.pubkey == clientKeyPair.publicKey)
+        #expect(auth.tags.contains(["challenge", "who-are-you"]))
+        #expect(try KeyPair.verifyEvent(auth))
+
+        await manager.disconnect()
+    }
+
+    // MARK: - Connecting
+
+    @Test("connecting does not wait for the relay's information document")
+    func connectDoesNotWaitForRelayInformation() async throws {
+        // The relay's WebSocket answers at once; its web server never does.
+        let server = try LoopbackRelayServer(leavingPlainHTTPUnanswered: true)
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let pool = NostrKit.RelayPool()
+        try await pool.addRelay(url: url)
+
+        let clock = ContinuousClock()
+        let started = clock.now
+        try await pool.connect(to: url)
+
+        // The information request gives up after ten seconds.
+        #expect(clock.now - started < .seconds(3))
+        #expect(await pool.getRelay(url)?.state == .connected)
+
+        await pool.disconnectAll()
+    }
+
+    // MARK: - Volume
+
+    @Test("a burst of events reaches the subscriber in full", arguments: [500, 5_000])
+    func burstIsDeliveredInFull(count: Int) async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let pool = NostrKit.RelayPool()
+        try await pool.addRelay(url: url)
+        try await pool.connect(to: url)
+
+        let subscription = try await pool.subscribe(filters: [Filter(kinds: [1])], id: "burst")
+        let events = await subscription.events
+        let delivered = StreamRecorder<NostrEvent>()
+        let recording = Task { await delivered.record(events) }
+        defer { recording.cancel() }
+        #expect(await eventually { server.requestCount(forSubscription: "burst") == 1 })
+
+        // What a relay sends in answer to a REQ that matches a lot: every
+        // stored event, as fast as the socket takes them.
+        let keyPair = try KeyPair.generate()
+        let frames = try (0..<count).map { index in
+            try eventFrame(
+                keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 1, content: "note \(index)")),
+                subscription: "burst"
+            )
+        }
+        for frame in frames {
+            server.send(frame)
+        }
+
+        #expect(await eventually(timeout: 20) { await delivered.elements.count == count })
+        let received = await delivered.elements.count
+        #expect(received == count, "\(count - received) of \(count) events never reached the subscriber")
+
+        await pool.disconnectAll()
+    }
+
+    // MARK: - Verifying what relays send
+
+    @Test("an event that is not authentic is discarded, and counted")
+    func forgedEventsAreDiscarded() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let service = RelayService(url: url, pingInterval: 0)
+        try await service.connect()
+        #expect(await eventually { server.acceptedConnectionCount == 1 })
+
+        let stream = await service.messages
+        let received = StreamRecorder<RelayMessage>()
+        let recording = Task { await received.record(stream) }
+        defer { recording.cancel() }
+
+        let alice = try KeyPair.generate()
+        let genuine = try note("what Alice wrote", by: alice)
+        let alsoGenuine = try note("and this", by: alice)
+
+        server.send(try eventFrame(genuine, subscription: "feed"))
+        // Her event with other words put in it: the id and signature no
+        // longer belong to what it says.
+        server.send(try eventFrame(tampered(genuine, content: "what Alice never wrote"), subscription: "feed"))
+        // An event that names her as its author, signed by someone else.
+        server.send(try eventFrame(forged(as: alice.publicKey, content: "nor this"), subscription: "feed"))
+        server.send(try eventFrame(alsoGenuine, subscription: "feed"))
+
+        #expect(await eventually(timeout: 5) { await received.elements.count == 2 })
+        #expect(await received.elements.compactMap(\.event?.content) == ["what Alice wrote", "and this"])
+        #expect(await service.rejectedEventCount == 2)
+
+        await service.disconnect()
+    }
+
+    @Test("a subscriber to the pool never sees an event that is not authentic")
+    func poolSubscribersOnlySeeAuthenticEvents() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let pool = NostrKit.RelayPool()
+        try await pool.addRelay(url: url)
+        try await pool.connect(to: url)
+
+        let subscription = try await pool.subscribe(filters: [Filter(kinds: [1])], id: "feed")
+        let events = await subscription.events
+        let delivered = StreamRecorder<NostrEvent>()
+        let recording = Task { await delivered.record(events) }
+        defer { recording.cancel() }
+        #expect(await eventually { server.requestCount(forSubscription: "feed") == 1 })
+
+        let alice = try KeyPair.generate()
+        let genuine = try note("what Alice wrote", by: alice)
+
+        // The altered copy goes first, under the real event's id. Were it
+        // remembered as seen, the real one would be dropped as a duplicate
+        // of it, and a relay could silence any event by getting in first.
+        server.send(try eventFrame(tampered(genuine, content: "what Alice never wrote"), subscription: "feed"))
+        server.send(try eventFrame(forged(as: alice.publicKey, content: "nor this"), subscription: "feed"))
+        server.send(try eventFrame(genuine, subscription: "feed"))
+
+        #expect(await eventually(timeout: 5) { await delivered.elements.isEmpty == false })
+        // Long enough for anything else the relay sent to have arrived too.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await delivered.elements.map(\.content) == ["what Alice wrote"])
+        #expect(await delivered.elements.map(\.id) == [genuine.id])
+
+        await pool.disconnectAll()
+    }
+
+    @Test("with verification off, the pool delivers what the relay sends as it is")
+    func verificationCanBeTurnedOff() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let pool = NostrKit.RelayPool(configuration: NostrKit.RelayPool.Configuration(verifiesEvents: false))
+        try await pool.addRelay(url: url)
+        try await pool.connect(to: url)
+
+        let subscription = try await pool.subscribe(filters: [Filter(kinds: [1])], id: "feed")
+        let events = await subscription.events
+        let delivered = StreamRecorder<NostrEvent>()
+        let recording = Task { await delivered.record(events) }
+        defer { recording.cancel() }
+        #expect(await eventually { server.requestCount(forSubscription: "feed") == 1 })
+
+        let alice = try KeyPair.generate()
+        server.send(try eventFrame(forged(as: alice.publicKey, content: "unchecked"), subscription: "feed"))
+
+        #expect(await eventually(timeout: 5) { await delivered.elements.map(\.content) == ["unchecked"] })
+
+        await pool.disconnectAll()
+    }
+
     // MARK: - Helpers
+
+    private func note(_ content: String, by keyPair: KeyPair) throws -> NostrEvent {
+        try keyPair.signEvent(NostrEvent(pubkey: keyPair.publicKey, kind: 1, content: content))
+    }
+
+    /// `event` as a relay might alter it: the same id and signature, around
+    /// other words.
+    private func tampered(_ event: NostrEvent, content: String) throws -> NostrEvent {
+        try NostrEvent(
+            id: event.id,
+            pubkey: event.pubkey,
+            createdAt: event.createdAt,
+            kind: event.kind,
+            tags: event.tags,
+            content: content,
+            sig: event.sig
+        )
+    }
+
+    /// A note that names `author` as its writer and has the id its contents
+    /// hash to, under a signature made with someone else's key.
+    private func forged(as author: PublicKey, content: String) throws -> NostrEvent {
+        let forger = try KeyPair.generate()
+        let signature = try note(content, by: forger).sig
+        let unsigned = NostrEvent(pubkey: author, kind: 1, content: content)
+        return try NostrEvent(
+            id: unsigned.calculateId(),
+            pubkey: author,
+            createdAt: unsigned.createdAt,
+            kind: unsigned.kind,
+            tags: unsigned.tags,
+            content: content,
+            sig: signature
+        )
+    }
+
 
     private func signedEvent(content: String, keyPair: KeyPair) throws -> NostrEvent {
         try keyPair.signEvent(NostrEvent(
@@ -201,8 +536,7 @@ struct RelayServiceSocketTests {
 
     /// A relay's `["EVENT", <subscription>, <event>]` frame.
     private func eventFrame(_ event: NostrEvent, subscription: String) throws -> String {
-        let json = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
-        return #"["EVENT","\#(subscription)",\#(json)]"#
+        try LoopbackRelayServer.eventFrame(event, subscription: subscription)
     }
 
     /// Decodes the event out of a client frame shaped `[<verb>, <event>]`.
@@ -226,6 +560,10 @@ private extension LoopbackRelayServer {
 private extension RelayMessage {
     var noticeText: String? {
         if case .notice(let message) = self { message } else { nil }
+    }
+
+    var event: NostrEvent? {
+        if case .event(_, let event) = self { event } else { nil }
     }
 }
 

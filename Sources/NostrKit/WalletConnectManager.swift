@@ -17,6 +17,10 @@ extension RelayPool: WalletRelayPool {
         !connectedRelays.isEmpty
     }
 
+    var connectedRelayURLs: Set<String> {
+        Set(connectedRelays.map(\.url))
+    }
+
     func addRelay(url: String) async throws {
         _ = try self.addRelay(url: url, metadata: nil)
     }
@@ -54,9 +58,12 @@ protocol WalletStorage: Actor {
 
 protocol WalletRelayPool: Actor {
     var hasConnectedRelay: Bool { get }
+    var connectedRelayURLs: Set<String> { get }
     func addRelay(url: String) async throws
+    func removeRelay(url: String) async
     func connectAll() async
-    func publish(_ event: NostrEvent) async -> [RelayPool.PublishResult]
+    func setAuthenticator(_ handler: (@Sendable (AuthChallenge) async throws -> AuthResponse)?) async
+    func publish(_ event: NostrEvent, until completion: RelayPool.PublishCompletion) async -> [RelayPool.PublishResult]
     func walletSubscribe(filters: [Filter], id: String?) async throws -> WalletSubscription
     func closeSubscription(id: String) async
     func disconnectAll() async
@@ -379,6 +386,30 @@ public class WalletConnectManager {
     private var processedNotifications: [String: Date] = [:]
     private var rateLimiter: NWCRateLimiter
     private var eventContinuations: [UUID: AsyncStream<NWCEvent>.Continuation] = [:]
+
+    /// The relays this manager has put into the pool: those of the wallet
+    /// connection in use. See ``useRelays(_:)``.
+    private var poolRelays: Set<String> = []
+
+    /// What the app asked ``listTransactions(from:until:limit:offset:unpaid:type:)``
+    /// for.
+    private struct TransactionQuery {
+        var from: Date?
+        var until: Date?
+        var limit: Int?
+        var offset: Int?
+        var unpaid: Bool?
+        var type: NWCTransactionType?
+
+        /// What a refresh asks for when the app has not listed transactions
+        /// itself.
+        static let mostRecent = TransactionQuery(limit: 10)
+    }
+
+    /// The query ``recentTransactions`` currently answers. A refresh repeats
+    /// it, so the list the app loaded comes back up to date rather than
+    /// replaced by a shorter one.
+    private var transactionQuery = TransactionQuery.mostRecent
     
     // Reconnection state
     private var reconnectionTask: Task<Void, Never>?
@@ -534,9 +565,8 @@ public class WalletConnectManager {
 
             do {
                 // Connect to relays
-                for relay in nwcURI.relays {
-                    try await relayPool.addRelay(url: relay)
-                }
+                await installAuthenticator(for: nwcURI)
+                try await useRelays(nwcURI.relays)
                 try await establishRelayConnections()
 
                 // Refresh capabilities (they may be stale from keychain)
@@ -554,6 +584,7 @@ public class WalletConnectManager {
             } catch {
                 connectionState = .failed(error)
                 lastError = error
+                await restoreActiveConnectionRelays()
                 throw error
             }
             return
@@ -565,9 +596,8 @@ public class WalletConnectManager {
 
         do {
             // Add relays to the pool
-            for relay in nwcURI.relays {
-                try await relayPool.addRelay(url: relay)
-            }
+            await installAuthenticator(for: nwcURI)
+            try await useRelays(nwcURI.relays)
 
             // Connect to relays
             try await establishRelayConnections()
@@ -596,38 +626,90 @@ public class WalletConnectManager {
         } catch {
             connectionState = .failed(error)
             lastError = error
+            await restoreActiveConnectionRelays()
             throw error
         }
     }
     
+    /// Makes the pool hold `relays`, and none the manager added for another
+    /// wallet connection.
+    ///
+    /// Relays belong to a connection. Left in the pool after a switch, the
+    /// previous wallet's relays would be dialed again and sent the new
+    /// wallet's requests, and one of them being up would pass for being
+    /// connected while nothing the new wallet listens on can be reached.
+    /// Has the pool answer relays' NIP-42 challenges as the client of
+    /// `uri`. Some wallet relays only serve authenticated clients.
+    private func installAuthenticator(for uri: NWCConnectionURI) async {
+        guard let clientKeyPair = try? KeyPair(privateKey: uri.secret) else { return }
+        await relayPool.setAuthenticator { challenge in
+            try CoreNostr.authenticate(challenge: challenge, keyPair: clientKeyPair)
+        }
+    }
+
+    private func useRelays(_ relays: [String]) async throws {
+        for stale in poolRelays.subtracting(relays) {
+            await relayPool.removeRelay(url: stale)
+        }
+        poolRelays.formIntersection(relays)
+
+        for relay in relays {
+            try await relayPool.addRelay(url: relay)
+            poolRelays.insert(relay)
+        }
+    }
+
+    /// Puts the pool back on the active connection's relays, after an attempt
+    /// to connect another wallet has failed partway and left it on that
+    /// wallet's. The connection that was in use stays the one in use, and
+    /// has to stay reachable.
+    private func restoreActiveConnectionRelays() async {
+        guard let uri = activeConnection?.uri else { return }
+        await installAuthenticator(for: uri)
+        try? await useRelays(uri.relays)
+        dialRelays()
+    }
+
     /// Dials the pool's relays and waits until at least one is connected.
     ///
-    /// `connectAll()` returns once each dial attempt resolves, but a dial that
-    /// loses the race against a cold network stack (common in the first moments
-    /// after app launch) leaves the pool empty even though the relay is
-    /// reachable moments later. Poll for a connection over a deadline, nudging
-    /// failed relays back into a dial every couple of seconds — `connect(to:)`
-    /// is idempotent for connected and in-flight relays, so the nudge never
-    /// disturbs a socket that is already up or mid-handshake.
+    /// A dial that loses the race against a cold network stack (common in the
+    /// first moments after app launch) leaves the pool empty even though the
+    /// relay is reachable moments later. Poll for a connection over a
+    /// deadline, nudging failed relays back into a dial every couple of
+    /// seconds — `connect(to:)` is idempotent for connected and in-flight
+    /// relays, so the nudge never disturbs a socket that is already up or
+    /// mid-handshake.
+    ///
+    /// The dials are started, not waited for. `connectAll()` returns only
+    /// once every relay has resolved, and a relay that is down can take the
+    /// whole deadline to do that — by which time another has long been ready.
     private func establishRelayConnections() async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(10))
 
-        await relayPool.connectAll()
+        dialRelays()
         var lastDial = clock.now
 
-        while clock.now < deadline {
+        while true {
             if await relayPool.hasConnectedRelay { return }
+            guard clock.now < deadline else { break }
 
             if clock.now - lastDial > .seconds(2) {
-                await relayPool.connectAll()
+                dialRelays()
                 lastDial = clock.now
             }
 
-            try? await Task.sleep(for: .milliseconds(250))
+            try await Task.sleep(for: .milliseconds(250))
         }
 
         throw NWCError(code: .other, message: "Unable to reach any wallet relay")
+    }
+
+    /// Starts a dial of every relay in the pool without waiting on the outcome.
+    private func dialRelays() {
+        Task { [relayPool] in
+            await relayPool.connectAll()
+        }
     }
 
     /// Disconnects from the currently active wallet.
@@ -673,6 +755,7 @@ public class WalletConnectManager {
         // Clear cached data
         balance = nil
         recentTransactions = []
+        transactionQuery = .mostRecent
         
         // Clear processed ID caches to prevent memory leaks
         processedResponses.removeAll()
@@ -766,12 +849,22 @@ public class WalletConnectManager {
         
         do {
             // Add relays to the pool
-            for relay in connection.uri.relays {
-                try await relayPool.addRelay(url: relay)
-            }
+            await installAuthenticator(for: connection.uri)
+            try await useRelays(connection.uri.relays)
 
             // Connect to relays
             try await establishRelayConnections()
+            
+            // What the wallet can do is read when it is first connected. If
+            // that came up empty — its info event had not arrived in the few
+            // seconds allowed — everything that depends on it stays off:
+            // notifications are never subscribed to, and the encryption is a
+            // guess. So a connection that still does not know asks again.
+            if connection.capabilities == nil,
+               let info = try await fetchWalletInfo(walletPubkey: connection.uri.walletPubkey) {
+                adoptCapabilities(info, forConnection: connection.id)
+                await saveConnections()
+            }
             
             connectionState = .connected
             
@@ -782,6 +875,17 @@ public class WalletConnectManager {
             connectionState = .failed(error)
             lastError = error
             throw error
+        }
+    }
+    
+    /// Records what a wallet said it can do, on the stored connection and on
+    /// the active one if that is the same connection.
+    private func adoptCapabilities(_ capabilities: NWCInfo, forConnection id: String) {
+        if let index = connections.firstIndex(where: { $0.id == id }) {
+            connections[index].capabilities = capabilities
+        }
+        if activeConnection?.id == id {
+            activeConnection?.capabilities = capabilities
         }
     }
     
@@ -1104,12 +1208,16 @@ public class WalletConnectManager {
             throw NWCError(code: .notImplemented, message: "Wallet does not support transaction listing")
         }
         try enforceRateLimit()
-        return try await fetchTransactions(from: from, until: until, limit: limit, offset: offset, unpaid: unpaid, type: type)
+
+        let query = TransactionQuery(from: from, until: until, limit: limit, offset: offset, unpaid: unpaid, type: type)
+        let transactions = try await fetchTransactions(query)
+        transactionQuery = query
+        return transactions
     }
 
     /// Fetches transactions without consuming a rate-limiter token.
     /// Used by user calls (after rate limiting) and internal notification refreshes.
-    private func fetchTransactions(from: Date? = nil, until: Date? = nil, limit: Int? = nil, offset: Int? = nil, unpaid: Bool? = nil, type: NWCTransactionType? = nil) async throws -> [NWCTransaction] {
+    private func fetchTransactions(_ query: TransactionQuery) async throws -> [NWCTransaction] {
         guard let connection = activeConnection else {
             throw NWCError(code: .unauthorized, message: "No active wallet connection")
         }
@@ -1121,22 +1229,22 @@ public class WalletConnectManager {
         defer { isLoading = false }
 
         var params: [String: AnyCodable] = [:]
-        if let from = from {
+        if let from = query.from {
             params["from"] = AnyCodable(Int64(from.timeIntervalSince1970))
         }
-        if let until = until {
+        if let until = query.until {
             params["until"] = AnyCodable(Int64(until.timeIntervalSince1970))
         }
-        if let limit = limit {
+        if let limit = query.limit {
             params["limit"] = AnyCodable(limit)
         }
-        if let offset = offset {
+        if let offset = query.offset {
             params["offset"] = AnyCodable(offset)
         }
-        if let unpaid = unpaid {
+        if let unpaid = query.unpaid {
             params["unpaid"] = AnyCodable(unpaid)
         }
-        if let type = type {
+        if let type = query.type {
             params["type"] = AnyCodable(type.rawValue)
         }
         
@@ -1876,8 +1984,8 @@ public class WalletConnectManager {
         subscriptions[request.id] = subscription.id
         
         // Publish request
-        let publishResults = await relayPool.publish(request)
-        guard publishResults.contains(where: { $0.success }) else {
+        let publishResults = await relayPool.publish(request, until: .firstAcceptance)
+        guard publishResults.mayHaveBeenDelivered else {
             await relayPool.closeSubscription(id: subscription.id)
             subscriptions.removeValue(forKey: request.id)
             throw NWCError(code: .other, message: "Failed to publish request to any relay")
@@ -1898,7 +2006,7 @@ public class WalletConnectManager {
                     for await event in subscription.events {
                         guard event.pubkey == walletPubkey else { continue }
                         guard event.kind == EventKind.nwcResponse.rawValue else { continue }
-                        guard (try? CoreNostr.verifyEvent(event)) == true else { continue }
+                        guard (try? KeyPair.verifyEvent(event)) == true else { continue }
 
                         // Parse this response
                         if let result = try? await self.parseMultiPayResponse(event, secret: secret, walletPubkey: walletPubkey) {
@@ -1986,22 +2094,24 @@ public class WalletConnectManager {
     ///
     /// JSON numbers can be decoded as Int, Int64, Double, etc. depending on their size
     /// and the decoder. This helper handles all common cases.
+    ///
+    /// The value comes from the wallet, so every conversion is checked. A
+    /// number that is not exactly an `Int64` — a fraction, a magnitude out of
+    /// range, a NaN — is not an amount or a timestamp, and reads as missing.
+    /// Converting one unchecked traps.
     private func extractInt64(from anyCodable: AnyCodable?) -> Int64? {
-        guard let value = anyCodable?.value else { return nil }
-        
-        if let int64 = value as? Int64 {
-            return int64
-        } else if let int = value as? Int {
-            return Int64(int)
-        } else if let double = value as? Double {
-            return Int64(double)
-        } else if let uint64 = value as? UInt64, uint64 <= UInt64(Int64.max) {
-            return Int64(uint64)
-        } else if let nsNumber = value as? NSNumber {
-            return nsNumber.int64Value
+        switch anyCodable?.value {
+        case let value as Int64:
+            value
+        case let value as Int:
+            Int64(value)
+        case let value as UInt64:
+            Int64(exactly: value)
+        case let value as Double:
+            Int64(exactly: value)
+        default:
+            nil
         }
-        
-        return nil
     }
     
     private func enforceRateLimit() throws {
@@ -2051,9 +2161,14 @@ public class WalletConnectManager {
                         // service itself. The info event is plaintext, so without
                         // this check a malicious relay could forge capabilities —
                         // e.g. advertise nip04-only to downgrade encryption.
+                        //
+                        // The check is of the signature and nothing more.
+                        // `CoreNostr.verifyEvent` also turns away events over
+                        // a year old, and a wallet publishes its info event
+                        // once and leaves it there.
                         guard event.kind == EventKind.nwcInfo.rawValue,
                               event.pubkey == walletPubkey,
-                              (try? CoreNostr.verifyEvent(event)) == true else {
+                              (try? KeyPair.verifyEvent(event)) == true else {
                             continue
                         }
                         return event
@@ -2121,10 +2236,13 @@ public class WalletConnectManager {
         subscriptions[request.id] = subscription.id
 
         // Publish request
-        let publishResults = await relayPool.publish(request)
+        let publishResults = await relayPool.publish(request, until: .firstAcceptance)
 
-        // Check if at least one relay accepted the event
-        guard publishResults.contains(where: { $0.success }) else {
+        // Give up only if no relay can have taken the request. One that was
+        // sent it and has not acknowledged may well have passed it on, and a
+        // payment reported as failed that the wallet then makes is the worse
+        // mistake. The response wait below covers the case where it did not.
+        guard publishResults.mayHaveBeenDelivered else {
             await relayPool.closeSubscription(id: subscription.id)
             subscriptions.removeValue(forKey: request.id)
             throw NWCError(code: .other, message: "Failed to publish request to any relay")
@@ -2155,7 +2273,13 @@ public class WalletConnectManager {
                         // event with the wallet's pubkey on it, but it cannot forge the
                         // signature or produce content that decrypts under the shared
                         // secret — skip junk and keep waiting for the real response.
-                        guard (try? CoreNostr.verifyEvent(event)) == true else { continue }
+                        //
+                        // Authenticity is all that is asked of it. The stricter
+                        // `CoreNostr.verifyEvent` also applies limits that say
+                        // nothing about who sent an event — on its size, on how
+                        // far its timestamp is from now — and a wallet whose
+                        // clock runs ahead would have every response refused.
+                        guard (try? KeyPair.verifyEvent(event)) == true else { continue }
                         guard let content = try? event.decryptNWCContent(with: clientSecret, peerPubkey: walletPubkey),
                               (try? JSONDecoder().decode(NWCResponse.self, from: Data(content.utf8))) != nil else {
                             continue
@@ -2279,7 +2403,7 @@ public class WalletConnectManager {
 
         guard processedNotifications[event.id] == nil else { return }
         guard event.pubkey == connection.uri.walletPubkey else { return }
-        guard (try? CoreNostr.verifyEvent(event)) == true else { return }
+        guard (try? KeyPair.verifyEvent(event)) == true else { return }
         markProcessed(event.id, in: &processedNotifications)
 
         do {
@@ -2306,7 +2430,7 @@ public class WalletConnectManager {
             // are internal refreshes — they bypass the rate limiter so wallet
             // activity can't starve user-initiated operations of tokens.
             _ = try? await fetchBalance()
-            _ = try? await fetchTransactions(limit: 10)
+            _ = try? await fetchTransactions(transactionQuery)
 
             broadcastEvent(nwcEvent)
         } catch {
@@ -2550,6 +2674,21 @@ extension WalletConnectManager {
             return true
         }
         return capabilities.methods.contains(method)
+    }
+
+    /// Checks whether the active wallet says it supports an optional NWC
+    /// extension.
+    ///
+    /// Extensions are the specifications kept alongside NIP-47 — notifications,
+    /// hold invoices, transaction history and so on — and a wallet lists the
+    /// ones it implements in its info event.
+    ///
+    /// - Parameter identifier: The extension's identifier, e.g. `"02"`
+    /// - Returns: `true` if the wallet lists the extension. `false` if it does
+    ///   not, or if what the wallet supports is not known: unlike a method,
+    ///   an extension is not something to try and see.
+    public func supportsExtension(_ identifier: String) -> Bool {
+        activeConnection?.capabilities?.extensions.contains(identifier) ?? false
     }
     
     /// Indicates whether the active wallet supports real-time notifications.

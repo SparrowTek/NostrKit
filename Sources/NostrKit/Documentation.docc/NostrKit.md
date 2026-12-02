@@ -193,16 +193,17 @@ let keyPair = try await keyStore.retrieve(identity: "main")
 The ``ProfileManager`` handles user profiles and metadata:
 
 ```swift
-let profileManager = ProfileManager(relayPool: pool)
+let profileManager = ProfileManager(relayPool: pool, eventCache: cache, keyStore: keyStore)
 
 // Fetch profiles
 let profile = try await profileManager.fetchProfile(pubkey: pubkey)
 
-// Update your profile
+// Update your profile, signing as the identity "main" in the key store.
+// Only the fields you name change.
 try await profileManager.updateProfile(
-    keyPair: keyPair,
     name: "Alice",
-    about: "iOS Developer"
+    about: "iOS Developer",
+    using: "main"
 )
 ```
 

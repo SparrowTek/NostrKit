@@ -10,6 +10,7 @@
 
 import Testing
 import Foundation
+import Synchronization
 import CoreNostr
 @testable import NostrKit
 
@@ -31,6 +32,8 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
     private var authenticator: (@Sendable (AuthChallenge) async throws -> AuthResponse)?
     private var continuation: AsyncStream<RelayMessage>.Continuation?
     private var _messages: AsyncStream<RelayMessage>
+    private var endsStreamsLate = false
+    private var lingering: [AsyncStream<RelayMessage>.Continuation] = []
 
     init(url: String) {
         self.url = url
@@ -41,7 +44,7 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
 
     var messages: AsyncStream<RelayMessage> { _messages }
 
-    var authenticationStatus: AuthenticationStatus { .notAuthenticated }
+    private(set) var authenticationStatus = AuthenticationStatus.notAuthenticated
 
     func connect() async throws {
         if connectShouldFail {
@@ -58,7 +61,11 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
 
     func disconnect() async {
         isConnected = false
-        continuation?.finish()
+        if endsStreamsLate, let continuation {
+            lingering.append(continuation)
+        } else {
+            continuation?.finish()
+        }
         continuation = nil
     }
 
@@ -103,6 +110,25 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
 
     func setConnectShouldFail(_ shouldFail: Bool) {
         connectShouldFail = shouldFail
+    }
+
+    /// Sets where the NIP-42 handshake stands, as the relay service reports it.
+    func setAuthenticationStatus(_ status: AuthenticationStatus) {
+        authenticationStatus = status
+    }
+
+    /// Makes `disconnect()` leave the old connection's stream open until
+    /// `endLingeringStreams()`, so that whoever is reading it learns of the
+    /// disconnect late — after the next connection is already up.
+    func endStreamsLate() {
+        endsStreamsLate = true
+    }
+
+    func endLingeringStreams() {
+        for continuation in lingering {
+            continuation.finish()
+        }
+        lingering.removeAll()
     }
 }
 
@@ -383,4 +409,313 @@ struct RelayPoolResilienceTests {
         #expect(results?.map(\.success) == [true])
         #expect(await pool.getRelay(relayURL)?.healthScore == 1.0)
     }
+
+    // MARK: - Waiting on Acknowledgements
+
+    /// A second relay for tests that need two. Unroutable, like `relayURL`.
+    private let secondRelayURL = "wss://127.0.0.1:2"
+
+    /// A pool connected to two scripted relays.
+    private func makePoolWithTwoRelays() async throws -> (
+        pool: NostrKit.RelayPool,
+        first: ScriptedRelayConnection,
+        second: ScriptedRelayConnection
+    ) {
+        let pool = makePool()
+        let first = ScriptedRelayConnection(url: relayURL)
+        let second = ScriptedRelayConnection(url: secondRelayURL)
+        try await pool.addRelay(url: relayURL, connection: first)
+        try await pool.addRelay(url: secondRelayURL, connection: second)
+        try await pool.connect(to: relayURL)
+        try await pool.connect(to: secondRelayURL)
+        return (pool, first, second)
+    }
+
+    /// Whether `event` has been handed to both relays.
+    private func reachedBoth(
+        _ event: NostrEvent,
+        _ first: ScriptedRelayConnection,
+        _ second: ScriptedRelayConnection
+    ) async -> Bool {
+        await eventually {
+            let reachedFirst = await first.publishedEvents.contains { $0.id == event.id }
+            let reachedSecond = await second.publishedEvents.contains { $0.id == event.id }
+            return reachedFirst && reachedSecond
+        }
+    }
+
+    @Test("publishing until the first acceptance does not wait on a relay that never answers")
+    func publishReturnsOnFirstAcceptance() async throws {
+        let (pool, prompt, silent) = try await makePoolWithTwoRelays()
+        let event = try signedEvent("request", keyPair: KeyPair.generate())
+
+        let clock = ContinuousClock()
+        let started = clock.now
+        async let results = pool.publish(event, until: .firstAcceptance)
+
+        // Both relays are sent the event; only one of them ever answers.
+        #expect(await reachedBoth(event, prompt, silent))
+        await prompt.emit(.ok(eventId: event.id, accepted: true, message: nil))
+
+        let answered = await results
+        #expect(answered.map(\.relay) == [relayURL])
+        #expect(answered.map(\.success) == [true])
+        // Giving up on the silent relay's acknowledgement takes five seconds.
+        #expect(clock.now - started < .seconds(3))
+    }
+
+    @Test("a rejection does not end the wait for an acceptance")
+    func publishWaitsPastARejection() async throws {
+        let (pool, refusing, accepting) = try await makePoolWithTwoRelays()
+        let event = try signedEvent("request", keyPair: KeyPair.generate())
+
+        async let results = pool.publish(event, until: .firstAcceptance)
+        #expect(await reachedBoth(event, refusing, accepting))
+
+        await refusing.emit(.ok(eventId: event.id, accepted: false, message: "blocked: not on the allow list"))
+        try await Task.sleep(for: .milliseconds(200))
+        await accepting.emit(.ok(eventId: event.id, accepted: true, message: nil))
+
+        let answered = await results
+        #expect(Set(answered.map(\.relay)) == [relayURL, secondRelayURL])
+        #expect(answered.filter(\.success).map(\.relay) == [secondRelayURL])
+    }
+
+    @Test("publishing until every relay has answered returns all of their results")
+    func publishWaitsForEveryRelay() async throws {
+        let (pool, quick, slow) = try await makePoolWithTwoRelays()
+        let event = try signedEvent("note", keyPair: KeyPair.generate())
+
+        async let results = pool.publish(event)
+        #expect(await reachedBoth(event, quick, slow))
+
+        await quick.emit(.ok(eventId: event.id, accepted: true, message: nil))
+        try await Task.sleep(for: .milliseconds(200))
+        await slow.emit(.ok(eventId: event.id, accepted: true, message: nil))
+
+        let answered = await results
+        #expect(Set(answered.map(\.relay)) == [relayURL, secondRelayURL])
+        #expect(answered.map(\.success) == [true, true])
+    }
+
+    @Test("a relay still unanswered when the publish returned is scored on its answer all the same")
+    func lateAnswersStillCount() async throws {
+        let (pool, prompt, late) = try await makePoolWithTwoRelays()
+        let event = try signedEvent("request", keyPair: KeyPair.generate())
+
+        async let results = pool.publish(event, until: .firstAcceptance)
+        #expect(await reachedBoth(event, prompt, late))
+        await prompt.emit(.ok(eventId: event.id, accepted: true, message: nil))
+        _ = await results
+
+        // The other relay turns the event down after the caller has moved on.
+        await late.emit(.ok(eventId: event.id, accepted: false, message: "rate-limited: slow down"))
+        #expect(await eventually {
+            guard let score = await pool.getRelay(secondRelayURL)?.healthScore else { return false }
+            return abs(score - 0.95) < 0.000_1
+        })
+    }
+
+    // MARK: - Publishing With Nothing Connected
+
+    @Test("a publish after disconnectAll does not bring the relays back up")
+    func publishRespectsAnIntentionalDisconnect() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        await pool.disconnectAll()
+        let dials = await connection.connectCallCount
+
+        // What a response still in flight does when its owner shuts down.
+        let results = await pool.publish(try signedEvent("late", keyPair: KeyPair.generate()))
+
+        #expect(results.isEmpty)
+        #expect(await connection.connectCallCount == dials)
+        #expect(await connection.isConnected == false)
+        #expect(await connection.publishedEvents.isEmpty)
+    }
+
+    // MARK: - Authentication (NIP-42)
+
+    private static let authRequired = "auth-required: we only accept events from authenticated users"
+
+    @Test("an event refused for lack of authentication is sent again once the relay has authenticated the client")
+    func publishIsRetriedAfterAuthentication() async throws {
+        let pool = makePool()
+        await pool.setAuthenticator(keyPair: try KeyPair.generate())
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        let event = try signedEvent("needs auth", keyPair: KeyPair.generate())
+
+        async let results = pool.publish(event)
+        #expect(await eventually { await connection.publishedEvents.count == 1 })
+        await connection.emit(.ok(eventId: event.id, accepted: false, message: Self.authRequired))
+
+        // The relay accepts the client's AUTH; the event goes out again.
+        await connection.setAuthenticationStatus(.authenticated(since: Date()))
+        #expect(await eventually { await connection.publishedEvents.count == 2 })
+        await connection.emit(.ok(eventId: event.id, accepted: true, message: nil))
+
+        #expect(await results.map(\.success) == [true])
+        #expect(await connection.publishedEvents.map(\.id) == [event.id, event.id])
+    }
+
+    @Test("an event refused for lack of authentication is not sent again when authentication fails")
+    func publishIsNotRetriedWhenAuthenticationFails() async throws {
+        let pool = makePool()
+        await pool.setAuthenticator(keyPair: try KeyPair.generate())
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        await connection.setAuthenticationStatus(.failed(reason: "restricted: not on the allow list"))
+
+        let results = await publish(
+            try signedEvent("needs auth", keyPair: KeyPair.generate()),
+            through: pool,
+            to: connection,
+            answering: false,
+            message: Self.authRequired
+        )
+
+        #expect(results?.map(\.success) == [false])
+        #expect(await connection.publishedEvents.count == 1)
+    }
+
+    @Test("without an authenticator, a refusal for lack of authentication is final")
+    func publishIsNotRetriedWithoutAnAuthenticator() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        await connection.setAuthenticationStatus(.authenticated(since: Date()))
+
+        let results = await publish(
+            try signedEvent("needs auth", keyPair: KeyPair.generate()),
+            through: pool,
+            to: connection,
+            answering: false,
+            message: Self.authRequired
+        )
+
+        #expect(results?.map(\.success) == [false])
+        #expect(await connection.publishedEvents.count == 1)
+    }
+
+    // MARK: - Monitors, Delegate, Relay Information
+
+    @Test("a connection that ends after the relay was connected again does not take the new one down")
+    func supersededMonitorLeavesTheLiveConnectionAlone() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+
+        // The relay is disconnected and connected again, and only then does
+        // the first connection's stream end.
+        await connection.endStreamsLate()
+        await pool.disconnect(from: relayURL)
+        try await pool.connect(to: relayURL)
+        let dials = await connection.connectCallCount
+        #expect(await pool.getRelay(relayURL)?.state == .connected)
+
+        await connection.endLingeringStreams()
+
+        // The old connection's monitor has nothing to say about the new one.
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(await pool.getRelay(relayURL)?.state == .connected)
+        #expect(await connection.connectCallCount == dials)
+    }
+
+    @Test("a delegate set on the pool hears about connections")
+    func delegateIsNotified() async throws {
+        let pool = makePool()
+        let delegate = RecordingPoolDelegate()
+        await pool.setDelegate(delegate)
+
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+        #expect(delegate.connected == [relayURL])
+
+        await pool.disconnect(from: relayURL)
+        #expect(delegate.disconnected == [relayURL])
+    }
+
+    @Test("a relay information document decodes, snake_case fields included")
+    func relayInformationDecoding() throws {
+        // The example from NIP-11, abridged.
+        let document = Data("""
+        {
+          "name": "JellyFish",
+          "description": "Stay Immortal!",
+          "pubkey": "bf2bee5281149c7c350f5d12ae32f514c7864ff10805182f4178538c2c421007",
+          "contact": "hi@dezh.tech",
+          "supported_nips": [1, 9, 11, 13, 17, 40, 42, 59, 70],
+          "software": "https://github.com/dezh-tech/immortal",
+          "version": "immortal - 0.0.9",
+          "limitation": {
+            "max_message_length": 70000,
+            "max_subscriptions": 350,
+            "max_limit": 5000,
+            "max_subid_length": 256,
+            "max_event_tags": 2000,
+            "max_content_length": 70000,
+            "min_pow_difficulty": 0,
+            "auth_required": false,
+            "payment_required": true,
+            "created_at_lower_limit": 94608000,
+            "created_at_upper_limit": 300
+          }
+        }
+        """.utf8)
+
+        let information = try RelayInformation(document: document)
+
+        #expect(information.name == "JellyFish")
+        #expect(information.supportedNips == [1, 9, 11, 13, 17, 40, 42, 59, 70])
+        #expect(information.limitation?.maxMessageLength == 70000)
+        #expect(information.limitation?.maxSubscriptions == 350)
+        #expect(information.limitation?.authRequired == false)
+        #expect(information.limitation?.paymentRequired == true)
+        #expect(information.limitation?.createdAtUpperLimit == 300)
+    }
+
+    @Test("a publish with nothing connected dials the relays nobody disconnected")
+    func publishDialsRelaysThatAreMerelyDown() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+
+        let results = await publish(
+            try signedEvent("first", keyPair: KeyPair.generate()),
+            through: pool,
+            to: connection,
+            answering: true
+        )
+
+        #expect(results?.map(\.success) == [true])
+        #expect(await connection.connectCallCount == 1)
+    }
+}
+
+/// A pool delegate that remembers what it was told.
+final class RecordingPoolDelegate: RelayPoolDelegate {
+    private let state = Mutex((connected: [String](), disconnected: [String]()))
+
+    var connected: [String] { state.withLock { $0.connected } }
+    var disconnected: [String] { state.withLock { $0.disconnected } }
+
+    func relayPool(_ pool: NostrKit.RelayPool, didConnectTo relay: String) async {
+        state.withLock { $0.connected.append(relay) }
+    }
+
+    func relayPool(_ pool: NostrKit.RelayPool, didDisconnectFrom relay: String) async {
+        state.withLock { $0.disconnected.append(relay) }
+    }
+
+    func relayPool(_ pool: NostrKit.RelayPool, relay: String, becameUnhealthyWithScore score: Double) async {}
+
+    func relayPool(_ pool: NostrKit.RelayPool, subscription: String, receivedEOSEFromAllRelays: Bool) async {}
 }

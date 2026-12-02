@@ -34,7 +34,12 @@ public actor EventCache {
         /// Maximum number of events to keep in memory
         public let maxMemoryEvents: Int
         
-        /// Maximum age of events before they're considered stale
+        /// How long an event stays in the cache after it was put there, in
+        /// seconds.
+        ///
+        /// It is the cached copy that goes stale, not the event: a profile
+        /// last changed two years ago is as cacheable as a note from this
+        /// morning, and each is dropped this long after it was cached.
         public let maxEventAge: TimeInterval
         
         /// Persistence mode
@@ -90,6 +95,11 @@ public actor EventCache {
     /// Persistence mode for the cache
     public enum PersistenceMode: Sendable {
         case memory
+        
+        /// Events are also kept as files in `directory`, one per event, named
+        /// after the event's id. The cache creates, reads and deletes those
+        /// files and no others, so the directory may hold other things; it
+        /// is still best given a directory of its own.
         case disk(directory: URL, maxSize: Int64)
     }
     
@@ -109,20 +119,33 @@ public actor EventCache {
     
     private let configuration: Configuration
     
-    /// In-memory event storage with LRU eviction
+    /// The events held in memory.
     private var memoryCache: [String: CachedEvent] = [:]
     
-    /// Order of event IDs for LRU eviction
-    private var lruOrder: [String] = []
+    /// Which of the events in memory was used longest ago.
+    private var accessLog = AccessLog()
+    
+    /// What is known of every event the cache holds, in memory or on disk,
+    /// by event id.
+    private var indexEntries: [String: IndexEntry] = [:]
     
     /// Event indices for efficient querying
     private var authorIndex: [String: Set<String>] = [:] // author -> event IDs
     private var kindIndex: [Int: Set<String>] = [:] // kind -> event IDs
-    private var tagIndex: [String: [String: Set<String>]] = [:] // tag name -> tag value -> event IDs
-    private var timestampIndex: [(Date, String)] = [] // (timestamp, event ID) sorted by timestamp
+    private var tagIndex: [TagKey: Set<String>] = [:] // single-letter tag -> event IDs
     
     /// Disk storage
     private let diskStorage: DiskEventStorage?
+    
+    /// The indexing of what was on disk when the cache was created. It is
+    /// done once, the first time something asks a question only the indices
+    /// can answer.
+    private var diskIndexing: Task<Void, Never>?
+    
+    /// Counts the times the cache has been cleared, so that an indexing of
+    /// the disk that was under way when it was does not bring back what was
+    /// cleared.
+    private var clearCount = 0
     
     /// Cache statistics
     private var stats = CacheStats()
@@ -143,52 +166,45 @@ public actor EventCache {
         case .disk(let directory, let maxSize):
             self.diskStorage = DiskEventStorage(directory: directory, maxSize: maxSize)
         }
-        
-        // Start cleanup task if enabled
-        if configuration.autoCleanup {
-            Task {
-                await startCleanupTask()
-            }
-        }
     }
     
     deinit {
         cleanupTask?.cancel()
+        diskIndexing?.cancel()
     }
     
     // MARK: - Event Storage
     
     /// Stores an event in the cache
+    ///
+    /// Only an authentic event is stored: one whose id is the hash of its
+    /// contents and whose signature is its author's. How old the event is
+    /// makes no difference.
+    ///
     /// - Parameter event: The event to store
     /// - Returns: Whether the event was newly stored (false if it was already cached)
+    /// - Throws: `NostrError` if the event is not authentic, or an error from
+    ///   the file system if it could not be written to disk
     @discardableResult
     public func store(_ event: NostrEvent) async throws -> Bool {
         let eventId = event.id
         
         // Check if already cached
-        if memoryCache[eventId] != nil {
+        if await cachedEvent(id: eventId) != nil {
             stats.cacheHits += 1
-            updateLRU(eventId: eventId)
             return false
-        }
-        
-        // Check disk storage
-        if let diskStorage = diskStorage,
-           try await diskStorage.contains(eventId: eventId) {
-            // Load from disk to memory
-            if let diskEvent = try await diskStorage.load(eventId: eventId) {
-                addToMemoryCache(diskEvent)
-                stats.cacheHits += 1
-                return false
-            }
         }
         
         stats.cacheMisses += 1
         
         // Validate event
-        guard try await validateEvent(event) else {
+        guard try KeyPair.verifyEvent(event) else {
             throw NostrError.invalidEvent(reason: .invalidContent)
         }
+        
+        // Looking on disk suspended this call, and another may have stored
+        // the event in the meantime.
+        guard memoryCache[eventId] == nil else { return false }
         
         // Create cached event
         let cachedEvent = CachedEvent(
@@ -197,16 +213,15 @@ public actor EventCache {
             relays: []
         )
         
-        // Add to memory cache
+        // Add to memory cache and update indices
         addToMemoryCache(cachedEvent)
+        index(event)
+        startCleanupTaskIfNeeded()
         
         // Add to disk storage if configured
         if let diskStorage = diskStorage {
             try await diskStorage.store(cachedEvent)
         }
-        
-        // Update indices
-        updateIndices(for: event, add: true)
         
         return true
     }
@@ -233,120 +248,72 @@ public actor EventCache {
     /// - Parameter id: The event ID
     /// - Returns: The event if found
     public func event(id: EventID) async -> NostrEvent? {
-        await eventById(id)
+        guard let cached = await cachedEvent(id: id) else {
+            stats.cacheMisses += 1
+            return nil
+        }
+        
+        stats.cacheHits += 1
+        return cached.event
     }
     
-    /// Retrieves an event by ID string
-    /// - Parameter id: The event ID as hex string
-    /// - Returns: The event if found
-    private func eventById(_ id: String) async -> NostrEvent? {
+    /// The cached event with an id, from memory or, failing that, from disk.
+    private func cachedEvent(id: String) async -> CachedEvent? {
         // Check memory cache
         if let cached = memoryCache[id] {
-            stats.cacheHits += 1
-            updateLRU(eventId: id)
-            return cached.event
+            accessLog.touch(id)
+            return cached
         }
         
         // Check disk storage
-        if let diskStorage = diskStorage {
-            if let cached = try? await diskStorage.load(eventId: id) {
-                stats.cacheHits += 1
-                addToMemoryCache(cached)
-                return cached.event
-            }
-        }
+        guard let cached = await diskStorage?.load(eventId: id) else { return nil }
         
-        stats.cacheMisses += 1
-        return nil
+        addToMemoryCache(cached)
+        index(cached.event)
+        return cached
     }
     
     /// Queries events matching a filter
+    ///
+    /// Events come back newest first and, between events of the same second,
+    /// lowest id first, as relays order them. `search` is matched against
+    /// the content, ignoring case.
+    ///
     /// - Parameter filter: The filter to match events against
     /// - Returns: Array of matching events
     public func query(filter: Filter) async -> [NostrEvent] {
-        var matchingIds = Set<String>()
+        await indexDiskIfNeeded()
         
-        // Start with all events if no specific filters
-        if filter.ids == nil && filter.authors == nil && filter.kinds == nil && filter.e == nil && filter.p == nil {
-            matchingIds = Set(memoryCache.keys)
-            
-            // Add disk events if available
-            if let diskStorage = diskStorage {
-                if let diskIds = try? await diskStorage.allEventIds() {
-                    matchingIds.formUnion(diskIds)
-                }
-            }
-        } else {
-            // Use indices for efficient filtering
-            var candidateSets: [Set<String>] = []
-            
-            // Filter by IDs
-            if let ids = filter.ids {
-                candidateSets.append(Set(ids))
-            }
-            
-            // Filter by authors
-            if let authors = filter.authors {
-                let authorMatches = authors.flatMap { authorIndex[$0] ?? [] }
-                candidateSets.append(Set(authorMatches))
-            }
-            
-            // Filter by kinds
-            if let kinds = filter.kinds {
-                let kindMatches = kinds.flatMap { kindIndex[$0] ?? [] }
-                candidateSets.append(Set(kindMatches))
-            }
-            
-            // Filter by e tags
-            if let eTags = filter.e {
-                let tagMatches = eTags.flatMap { tagIndex["e"]?[$0] ?? [] }
-                if !tagMatches.isEmpty {
-                    candidateSets.append(Set(tagMatches))
-                }
-            }
-            
-            // Filter by p tags
-            if let pTags = filter.p {
-                let tagMatches = pTags.flatMap { tagIndex["p"]?[$0] ?? [] }
-                if !tagMatches.isEmpty {
-                    candidateSets.append(Set(tagMatches))
-                }
-            }
-            
-            // Intersect all candidate sets
-            if !candidateSets.isEmpty {
-                matchingIds = candidateSets.reduce(candidateSets[0]) { $0.intersection($1) }
-            }
+        // Narrow down by what the indices know, then by time, before a
+        // single event is loaded: with a limit, only about that many are.
+        let since = filter.since ?? .min
+        let until = filter.until ?? .max
+        var candidates: [(id: String, createdAt: Int64)] = []
+        for id in candidateIDs(for: filter) {
+            guard let createdAt = indexEntries[id]?.createdAt, createdAt >= since, createdAt <= until else { continue }
+            candidates.append((id, createdAt))
+        }
+        candidates.sort { first, second in
+            first.createdAt == second.createdAt ? first.id < second.id : first.createdAt > second.createdAt
         }
         
-        // Load events and apply remaining filters
+        let limit = filter.limit.flatMap { $0 > 0 ? $0 : nil }
         var events: [NostrEvent] = []
         
-        for eventId in matchingIds {
-            if let event = await eventById(eventId) {
-                // Apply time filters
-                if let since = filter.since, event.createdAt < since {
-                    continue
-                }
-                if let until = filter.until, event.createdAt > until {
-                    continue
-                }
-                
-                // Apply additional filter checks
-                if matchesFilter(event: event, filter: filter) {
-                    events.append(event)
-                }
+        for candidate in candidates {
+            if let limit, events.count >= limit { break }
+            
+            guard let cached = await cachedEvent(id: candidate.id) else {
+                // Gone from disk behind the cache's back.
+                unindex(candidate.id)
+                continue
+            }
+            if matchesFilter(event: cached.event, filter: filter) {
+                events.append(cached.event)
             }
         }
         
-        // Sort by timestamp (newest first)
-        events.sort { $0.createdAt > $1.createdAt }
-        
-        // Apply limit
-        if let limit = filter.limit, limit > 0 {
-            events = Array(events.prefix(limit))
-        }
-        
+        stats.cacheHits += events.count
         return events
     }
     
@@ -375,40 +342,23 @@ public actor EventCache {
     /// - Returns: Whether an event was removed
     @discardableResult
     public func remove(id: EventID) async -> Bool {
-        await removeById(id)
-    }
-    
-    /// Removes an event from the cache
-    /// - Parameter id: The event ID hex string to remove
-    /// - Returns: Whether an event was removed
-    @discardableResult
-    private func removeById(_ id: String) async -> Bool {
-        guard let cached = memoryCache.removeValue(forKey: id) else {
-            // Try disk storage
-            if let diskStorage {
-                return (try? await diskStorage.delete(eventId: id)) ?? false
-            }
-            return false
-        }
+        let wasInMemory = memoryCache.removeValue(forKey: id) != nil
+        accessLog.remove(id)
+        unindex(id)
         
-        // Update indices
-        updateIndices(for: cached.event, add: false)
-        
-        // Remove from LRU
-        lruOrder.removeAll { $0 == id }
-        
-        // Remove from disk
-        if let diskStorage {
-            _ = try? await diskStorage.delete(eventId: id)
-        }
-        
-        return true
+        let wasOnDisk = await diskStorage?.delete(eventId: id) ?? false
+        return wasInMemory || wasOnDisk
     }
     
     /// Processes event deletions according to NIP-09
+    ///
+    /// Only an author can delete their own events, so the request has to be
+    /// authentic: one whose id or signature does not verify is ignored.
+    ///
     /// - Parameter deletionEvent: The deletion event (kind 5)
     public func processDeletion(_ deletionEvent: NostrEvent) async {
-        guard deletionEvent.kind == EventKind.deletion.rawValue else { return }
+        guard deletionEvent.kind == EventKind.deletion.rawValue,
+              (try? KeyPair.verifyEvent(deletionEvent)) == true else { return }
         
         // Get event IDs to delete
         let eventIds = deletionEvent.tags
@@ -417,8 +367,8 @@ public actor EventCache {
         
         // Only delete events from the same author
         for eventId in eventIds {
-            if let event = await event(id: eventId),
-               event.pubkey == deletionEvent.pubkey {
+            if let cached = await cachedEvent(id: eventId),
+               cached.event.pubkey == deletionEvent.pubkey {
                 await remove(id: eventId)
             }
         }
@@ -427,42 +377,114 @@ public actor EventCache {
     // MARK: - Cache Management
     
     /// Clears all events from the cache
+    ///
+    /// On disk, the files of cached events are removed. Anything else in the
+    /// cache's directory is left as it is.
     public func clear() async {
+        diskIndexing?.cancel()
+        // Nothing is left on disk to index.
+        diskIndexing = Task {}
+        clearCount += 1
+        
         memoryCache.removeAll()
-        lruOrder.removeAll()
+        accessLog = AccessLog()
+        indexEntries.removeAll()
         authorIndex.removeAll()
         kindIndex.removeAll()
         tagIndex.removeAll()
-        timestampIndex.removeAll()
         
-        if let diskStorage = diskStorage {
-            try? await diskStorage.clear()
-        }
+        await diskStorage?.clear()
         
         stats = CacheStats()
     }
     
     /// Gets current cache statistics
     public func statistics() async -> Statistics {
-        let diskEvents = (try? await diskStorage?.count()) ?? 0
-        let diskSize = (try? await diskStorage?.size()) ?? 0
+        await indexDiskIfNeeded()
         
-        let oldestDate = timestampIndex.first?.0
-        let newestDate = timestampIndex.last?.0
+        let diskEvents = await diskStorage?.count() ?? 0
+        let diskSize = await diskStorage?.size() ?? 0
+        let timestamps = indexEntries.values.map(\.createdAt)
         
         return Statistics(
-            totalEvents: memoryCache.count + diskEvents,
+            // Every event the cache holds, counted once wherever it is kept.
+            totalEvents: indexEntries.count,
             memoryEvents: memoryCache.count,
             diskEvents: diskEvents,
             cacheHits: stats.cacheHits,
             cacheMisses: stats.cacheMisses,
             diskSize: diskSize,
-            oldestEventDate: oldestDate,
-            newestEventDate: newestDate
+            oldestEventDate: timestamps.min().map { Date(timeIntervalSince1970: TimeInterval($0)) },
+            newestEventDate: timestamps.max().map { Date(timeIntervalSince1970: TimeInterval($0)) }
         )
     }
     
+    /// Drops the events that have been in the cache for longer than
+    /// ``Configuration/maxEventAge``, and on disk as many of the oldest as
+    /// it takes to get back under the size limit.
+    ///
+    /// Runs every ``Configuration/cleanupInterval`` if
+    /// ``Configuration/autoCleanup`` is on; `internal` so that tests need not
+    /// wait for it.
+    func performCleanup() async {
+        let cutoffDate = Date().addingTimeInterval(-configuration.maxEventAge)
+        
+        // Find expired events
+        let expiredIds = memoryCache.values
+            .filter { $0.receivedAt < cutoffDate }
+            .map(\.event.id)
+        
+        // Remove expired events
+        for eventId in expiredIds {
+            await remove(id: eventId)
+        }
+        
+        // Clean up disk storage, and forget what it dropped
+        for eventId in await diskStorage?.cleanup(removingEventsStoredBefore: cutoffDate) ?? [] {
+            memoryCache.removeValue(forKey: eventId)
+            accessLog.remove(eventId)
+            unindex(eventId)
+        }
+    }
+    
     // MARK: - Private Methods
+    
+    /// The ids of the events that can match `filter`, going by the indices.
+    private func candidateIDs(for filter: Filter) -> Set<String> {
+        var candidateSets: [Set<String>] = []
+        
+        // Filter by IDs
+        if let ids = filter.ids {
+            candidateSets.append(Set(ids))
+        }
+        
+        // Filter by authors
+        if let authors = filter.authors {
+            candidateSets.append(authors.reduce(into: Set<String>()) { $0.formUnion(authorIndex[$1] ?? []) })
+        }
+        
+        // Filter by kinds
+        if let kinds = filter.kinds {
+            candidateSets.append(kinds.reduce(into: Set<String>()) { $0.formUnion(kindIndex[$1] ?? []) })
+        }
+        
+        // Filter by e and p tags. A tag no cached event carries leaves
+        // nothing to match, which is not the same as no condition at all.
+        for (name, values) in [("e", filter.e), ("p", filter.p)] {
+            guard let values else { continue }
+            candidateSets.append(values.reduce(into: Set<String>()) {
+                $0.formUnion(tagIndex[TagKey(name: name, value: $1)] ?? [])
+            })
+        }
+        
+        // Intersect all candidate sets, the smallest first
+        candidateSets.sort { $0.count < $1.count }
+        guard let smallest = candidateSets.first else {
+            // No condition the indices can help with: every event.
+            return Set(indexEntries.keys)
+        }
+        return candidateSets.dropFirst().reduce(smallest) { $0.intersection($1) }
+    }
     
     private func matchesFilter(event: NostrEvent, filter: Filter) -> Bool {
         // Check IDs
@@ -477,6 +499,14 @@ public actor EventCache {
         
         // Check kinds
         if let kinds = filter.kinds, !kinds.contains(event.kind) {
+            return false
+        }
+        
+        // Check time range
+        if let since = filter.since, event.createdAt < since {
+            return false
+        }
+        if let until = filter.until, event.createdAt > until {
             return false
         }
         
@@ -496,138 +526,113 @@ public actor EventCache {
             }
         }
         
+        // Check search terms
+        if let search = filter.search, !search.isEmpty,
+           !event.content.localizedCaseInsensitiveContains(search) {
+            return false
+        }
+        
         return true
     }
     
     private func addToMemoryCache(_ cached: CachedEvent) {
         let eventId = cached.event.id
         
-        // Check memory limit
-        if memoryCache.count >= configuration.maxMemoryEvents {
-            evictOldestFromMemory()
-        }
-        
         memoryCache[eventId] = cached
-        lruOrder.append(eventId)
-    }
-    
-    private func updateLRU(eventId: String) {
-        // Move to end of LRU order
-        lruOrder.removeAll { $0 == eventId }
-        lruOrder.append(eventId)
-    }
-    
-    private func evictOldestFromMemory() {
-        guard let oldestId = lruOrder.first else { return }
+        accessLog.touch(eventId)
         
-        lruOrder.removeFirst()
-        
-        if let cached = memoryCache.removeValue(forKey: oldestId) {
-            updateIndices(for: cached.event, add: false)
-        }
-    }
-    
-    private func updateIndices(for event: NostrEvent, add: Bool) {
-        let eventId = event.id
-        
-        // Author index
-        if add {
-            authorIndex[event.pubkey, default: []].insert(eventId)
-        } else {
-            authorIndex[event.pubkey]?.remove(eventId)
-            if authorIndex[event.pubkey]?.isEmpty == true {
-                authorIndex.removeValue(forKey: event.pubkey)
-            }
-        }
-        
-        // Kind index
-        if add {
-            kindIndex[event.kind, default: []].insert(eventId)
-        } else {
-            kindIndex[event.kind]?.remove(eventId)
-            if kindIndex[event.kind]?.isEmpty == true {
-                kindIndex.removeValue(forKey: event.kind)
-            }
-        }
-        
-        // Tag index
-        for tag in event.tags {
-            guard tag.count >= 2 else { continue }
-            let tagName = tag[0]
-            let tagValue = tag[1]
+        // Check memory limit
+        while memoryCache.count > max(0, configuration.maxMemoryEvents),
+              let oldestId = accessLog.removeLeastRecentlyUsed() {
+            memoryCache.removeValue(forKey: oldestId)
             
-            if add {
-                if tagIndex[tagName] == nil {
-                    tagIndex[tagName] = [:]
-                }
-                tagIndex[tagName]?[tagValue, default: []].insert(eventId)
-            } else {
-                tagIndex[tagName]?[tagValue]?.remove(eventId)
-                if tagIndex[tagName]?[tagValue]?.isEmpty == true {
-                    tagIndex[tagName]?.removeValue(forKey: tagValue)
-                }
-                if tagIndex[tagName]?.isEmpty == true {
-                    tagIndex.removeValue(forKey: tagName)
-                }
-            }
-        }
-        
-        // Timestamp index
-        if add {
-            let eventDate = Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-            let entry = (eventDate, eventId)
-            let insertIndex = timestampIndex.firstIndex { $0.0 > eventDate } ?? timestampIndex.count
-            timestampIndex.insert(entry, at: insertIndex)
-        } else {
-            timestampIndex.removeAll { $0.1 == eventId }
-        }
-    }
-    
-    private func validateEvent(_ event: NostrEvent) async throws -> Bool {
-        // Basic validation is done by CoreNostr
-        // Additional validation can be added here
-        
-        // Check event age
-        let eventDate = Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-        let age = Date().timeIntervalSince(eventDate)
-        if age > configuration.maxEventAge {
-            return false
-        }
-        
-        // Verify event
-        return try CoreNostr.verifyEvent(event)
-    }
-    
-    private func startCleanupTask() {
-        cleanupTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(configuration.cleanupInterval * 1_000_000_000))
-                await performCleanup()
+            // An event that is also on disk is still in the cache, and is
+            // found and read back when asked for. One that was only in
+            // memory is gone.
+            if diskStorage == nil {
+                unindex(oldestId)
             }
         }
     }
     
-    private func performCleanup() async {
-        let cutoffDate = Date().addingTimeInterval(-configuration.maxEventAge)
+    /// Makes an event findable by its author, kind and tags.
+    private func index(_ event: NostrEvent) {
+        let eventId = event.id
+        guard indexEntries[eventId] == nil else { return }
         
-        // Find expired events
-        var expiredIds: [String] = []
-        for (timestamp, eventId) in timestampIndex {
-            if timestamp < cutoffDate {
-                expiredIds.append(eventId)
-            } else {
-                break // Timestamp index is sorted
+        let entry = IndexEntry(event)
+        indexEntries[eventId] = entry
+        authorIndex[entry.pubkey, default: []].insert(eventId)
+        kindIndex[entry.kind, default: []].insert(eventId)
+        for tag in entry.tags {
+            tagIndex[tag, default: []].insert(eventId)
+        }
+    }
+    
+    /// Forgets where an event was to be found.
+    private func unindex(_ eventId: String) {
+        guard let entry = indexEntries.removeValue(forKey: eventId) else { return }
+        
+        authorIndex[entry.pubkey]?.remove(eventId)
+        if authorIndex[entry.pubkey]?.isEmpty == true {
+            authorIndex.removeValue(forKey: entry.pubkey)
+        }
+        
+        kindIndex[entry.kind]?.remove(eventId)
+        if kindIndex[entry.kind]?.isEmpty == true {
+            kindIndex.removeValue(forKey: entry.kind)
+        }
+        
+        for tag in entry.tags {
+            tagIndex[tag]?.remove(eventId)
+            if tagIndex[tag]?.isEmpty == true {
+                tagIndex.removeValue(forKey: tag)
             }
         }
-        
-        // Remove expired events
-        for eventId in expiredIds {
-            await remove(id: eventId)
+    }
+    
+    /// Indexes the events that were on disk when the cache was created, the
+    /// first time it is called, and waits for that to be done every time.
+    ///
+    /// The indices live in memory and start out empty, while the events on
+    /// disk outlast the app. Without this, a cache that was full when the
+    /// app last quit could find none of it by author, kind or tag.
+    private func indexDiskIfNeeded() async {
+        if diskIndexing == nil, let diskStorage {
+            let clearCount = clearCount
+            diskIndexing = Task { [weak self] in
+                // A batch at a time, so that a large cache is never all in
+                // memory at once.
+                for batch in await diskStorage.eventIDs().chunked(into: 500) {
+                    guard !Task.isCancelled else { return }
+                    let events = await diskStorage.events(withIDs: batch)
+                    await self?.index(events, readBeforeClear: clearCount)
+                }
+            }
         }
+        await diskIndexing?.value
+    }
+    
+    /// Indexes events read from disk, unless the cache has been cleared
+    /// since the reading began.
+    private func index(_ events: [NostrEvent], readBeforeClear clearCount: Int) {
+        guard clearCount == self.clearCount else { return }
+        for event in events {
+            index(event)
+        }
+    }
+    
+    private func startCleanupTaskIfNeeded() {
+        // An interval that is not a positive length of time would be no
+        // pause at all between one cleanup and the next.
+        guard configuration.autoCleanup, cleanupTask == nil, configuration.cleanupInterval > 0 else { return }
+        let interval = Duration.wait(seconds: configuration.cleanupInterval)
         
-        // Clean up disk storage
-        if let diskStorage = diskStorage {
-            try? await diskStorage.cleanup(maxAge: configuration.maxEventAge)
+        cleanupTask = Task { [weak self] in
+            while (try? await Task.sleep(for: interval)) != nil {
+                guard let self else { return }
+                await self.performCleanup()
+            }
         }
     }
 }
@@ -647,9 +652,96 @@ private struct CacheStats {
     var cacheMisses: Int = 0
 }
 
+/// A tag an event can be found by: its name and first value.
+private struct TagKey: Hashable {
+    let name: String
+    let value: String
+}
+
+/// What the cache keeps in memory about every event it holds, wherever the
+/// event itself is: enough to find it by, to order it by, and to take it out
+/// of the indices again.
+private struct IndexEntry {
+    let pubkey: PublicKey
+    let kind: Int
+    let createdAt: Int64
+    let tags: [TagKey]
+    
+    init(_ event: NostrEvent) {
+        pubkey = event.pubkey
+        kind = event.kind
+        createdAt = event.createdAt
+        // Single-letter tags are the ones filters can ask for (NIP-01). The
+        // others — the invoice in a zap receipt, say — can be long, and
+        // nothing would ever look them up.
+        tags = event.tags.compactMap { tag in
+            guard tag.count >= 2, tag[0].count == 1 else { return nil }
+            return TagKey(name: tag[0], value: tag[1])
+        }
+    }
+}
+
+/// Keeps track of which of a set of ids was used least recently.
+///
+/// Every use is appended to a log. An id's earlier entries are not searched
+/// for and removed, which would cost a pass over the log on every use: they
+/// are left where they are and recognised as out of date when they come to
+/// the front. The log is rewritten without them once they outnumber the
+/// entries that count.
+private struct AccessLog {
+    private var entries: [(id: String, tick: UInt64)] = []
+    private var head = 0
+    private var latestTick: [String: UInt64] = [:]
+    private var tick: UInt64 = 0
+    
+    /// Records that `id` was used just now.
+    mutating func touch(_ id: String) {
+        tick += 1
+        latestTick[id] = tick
+        entries.append((id, tick))
+        
+        if entries.count - head > 2 * latestTick.count + 64 {
+            entries = entries[head...].filter { latestTick[$0.id] == $0.tick }
+            head = 0
+        }
+    }
+    
+    /// Stops keeping track of `id`.
+    mutating func remove(_ id: String) {
+        latestTick.removeValue(forKey: id)
+    }
+    
+    /// Stops keeping track of the id used longest ago, and returns it.
+    mutating func removeLeastRecentlyUsed() -> String? {
+        while head < entries.count {
+            let entry = entries[head]
+            head += 1
+            if latestTick[entry.id] == entry.tick {
+                latestTick.removeValue(forKey: entry.id)
+                return entry.id
+            }
+        }
+        return nil
+    }
+}
+
+private extension Array {
+    /// The array cut into consecutive pieces of `size` elements, the last
+    /// one possibly shorter.
+    func chunked(into size: Int) -> [[Element]] {
+        stride(from: 0, to: count, by: Swift.max(1, size)).map { start in
+            Array(self[start..<Swift.min(start + Swift.max(1, size), count)])
+        }
+    }
+}
+
 // MARK: - Disk Storage
 
 /// Handles disk persistence for events
+///
+/// Each event is a file named after its id. Those are the only files this
+/// creates, reads or deletes: the directory is given by the app, and what
+/// else it holds is not the cache's to touch.
 private actor DiskEventStorage {
     private let directory: URL
     private let maxSize: Int64
@@ -663,122 +755,121 @@ private actor DiskEventStorage {
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     
-    func store(_ cached: CachedEvent) async throws {
-        let eventId = cached.event.id
-        let fileURL = directory.appendingPathComponent("\(eventId).json")
-        
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(cached.event)
-        
-        try data.write(to: fileURL)
+    // MARK: Files
+    
+    /// Whether `id` is an event id as it is written: 64 lowercase hex digits.
+    private static func isEventID(_ id: String) -> Bool {
+        id.utf8.count == 64 && id.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
     
-    func load(eventId: String) async throws -> CachedEvent? {
-        let fileURL = directory.appendingPathComponent("\(eventId).json")
+    /// The file of the event with an id, or `nil` if `id` is not an event
+    /// id. Ids come from callers and from relays, and one such as
+    /// `../../Documents/notes` would otherwise name a file that is none of
+    /// the cache's business.
+    private func fileURL(for eventId: String) -> URL? {
+        guard Self.isEventID(eventId) else { return nil }
+        return directory.appendingPathComponent("\(eventId).json")
+    }
+    
+    /// The event files in the directory.
+    private func eventFiles(includingPropertiesForKeys keys: [URLResourceKey] = []) -> [URL] {
+        let contents = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)) ?? []
+        return contents.filter { url in
+            url.pathExtension == "json" && Self.isEventID(url.deletingPathExtension().lastPathComponent)
+        }
+    }
+    
+    // MARK: Events
+    
+    func store(_ cached: CachedEvent) throws {
+        guard let fileURL = fileURL(for: cached.event.id) else {
+            throw NostrError.invalidEvent(reason: .missingId)
+        }
         
-        guard fileManager.fileExists(atPath: fileURL.path) else {
+        let data = try JSONEncoder().encode(cached.event)
+        try data.write(to: fileURL, options: .atomic)
+    }
+    
+    /// The cached event with an id, or `nil` if there is no file for it or
+    /// the file cannot be read as an event.
+    func load(eventId: String) -> CachedEvent? {
+        guard let fileURL = fileURL(for: eventId),
+              let data = try? Data(contentsOf: fileURL),
+              let event = try? JSONDecoder().decode(NostrEvent.self, from: data),
+              event.id == eventId else {
             return nil
         }
         
-        let data = try Data(contentsOf: fileURL)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let event = try decoder.decode(NostrEvent.self, from: data)
-        
-        // Get file creation date
-        let attributes = try fileManager.attributesOfItem(atPath: fileURL.path)
-        let receivedAt = attributes[.creationDate] as? Date ?? Date()
-        
         return CachedEvent(
             event: event,
-            receivedAt: receivedAt,
+            receivedAt: Self.storageDate(of: fileURL),
             relays: []
         )
     }
     
-    func delete(eventId: String) async throws -> Bool {
-        let fileURL = directory.appendingPathComponent("\(eventId).json")
-        
-        guard fileManager.fileExists(atPath: fileURL.path) else {
-            return false
-        }
-        
-        try fileManager.removeItem(at: fileURL)
-        return true
+    /// When a file was written: its creation date, or failing that the date
+    /// it was last changed. A file that can tell neither counts as new, so
+    /// that it is not taken for expired.
+    private static func storageDate(of url: URL) -> Date {
+        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        return values?.creationDate ?? values?.contentModificationDate ?? Date()
     }
     
-    func contains(eventId: String) async throws -> Bool {
-        let fileURL = directory.appendingPathComponent("\(eventId).json")
-        return fileManager.fileExists(atPath: fileURL.path)
+    /// The events with the given ids that are on disk and readable.
+    func events(withIDs ids: [String]) -> [NostrEvent] {
+        ids.compactMap { load(eventId: $0)?.event }
     }
     
-    func allEventIds() async throws -> [String] {
-        let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        
-        return contents.compactMap { url in
-            guard url.pathExtension == "json" else { return nil }
-            return url.deletingPathExtension().lastPathComponent
-        }
+    /// - Returns: Whether there was a file to delete.
+    @discardableResult
+    func delete(eventId: String) -> Bool {
+        guard let fileURL = fileURL(for: eventId) else { return false }
+        return (try? fileManager.removeItem(at: fileURL)) != nil
     }
     
-    func count() async throws -> Int {
-        try await allEventIds().count
+    func eventIDs() -> [String] {
+        eventFiles().map { $0.deletingPathExtension().lastPathComponent }
     }
     
-    func size() async throws -> Int64 {
-        let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
-        
-        var totalSize: Int64 = 0
-        for url in contents {
-            let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
-            totalSize += Int64(resourceValues.fileSize ?? 0)
-        }
-        
-        return totalSize
+    func count() -> Int {
+        eventFiles().count
     }
     
-    func clear() async throws {
-        let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        
-        for url in contents {
-            try fileManager.removeItem(at: url)
+    func size() -> Int64 {
+        eventFiles(includingPropertiesForKeys: [.fileSizeKey]).reduce(0) { total, url in
+            total + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
         }
     }
     
-    func cleanup(maxAge: TimeInterval) async throws {
-        let cutoffDate = Date().addingTimeInterval(-maxAge)
-        let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey])
-        
-        for url in contents {
-            let resourceValues = try url.resourceValues(forKeys: [.creationDateKey])
-            if let creationDate = resourceValues.creationDate, creationDate < cutoffDate {
-                try fileManager.removeItem(at: url)
+    func clear() {
+        for url in eventFiles() {
+            try? fileManager.removeItem(at: url)
+        }
+    }
+    
+    /// Deletes the events stored before `cutoffDate`, and then the oldest of
+    /// the rest until what is left fits the size limit.
+    ///
+    /// - Returns: The ids of the events that were deleted.
+    func cleanup(removingEventsStoredBefore cutoffDate: Date) -> [String] {
+        let files = eventFiles(includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
+            .map { url -> (url: URL, storedAt: Date, size: Int64) in
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                return (url, Self.storageDate(of: url), Int64(size))
             }
+            .sorted { $0.storedAt < $1.storedAt }
+        
+        var excess = files.reduce(0) { $0 + $1.size } - maxSize
+        var removed: [String] = []
+        
+        // Oldest first: expired ones, and then as many more as are in the
+        // way of the size limit.
+        for file in files where file.storedAt < cutoffDate || excess > 0 {
+            guard (try? fileManager.removeItem(at: file.url)) != nil else { continue }
+            excess -= file.size
+            removed.append(file.url.deletingPathExtension().lastPathComponent)
         }
         
-        // Also check total size
-        let currentSize = try await size()
-        if currentSize > maxSize {
-            // Remove oldest files until under limit
-            let sortedContents = try contents.sorted { url1, url2 in
-                let date1 = try url1.resourceValues(forKeys: [.creationDateKey]).creationDate ?? Date()
-                let date2 = try url2.resourceValues(forKeys: [.creationDateKey]).creationDate ?? Date()
-                return date1 < date2
-            }
-            
-            var removedSize: Int64 = 0
-            for url in sortedContents {
-                if currentSize - removedSize <= maxSize {
-                    break
-                }
-                
-                let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
-                let fileSize = Int64(resourceValues.fileSize ?? 0)
-                
-                try fileManager.removeItem(at: url)
-                removedSize += fileSize
-            }
-        }
+        return removed
     }
 }

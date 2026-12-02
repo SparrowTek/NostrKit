@@ -163,9 +163,6 @@ struct ConnectSignerView: View {
     
     func handleNIP46Error(_ error: NIP46.NIP46Error) {
         switch error {
-        case .authRequired(let url):
-            // Open URL in browser for authentication
-            UIApplication.shared.open(url)
         case .timeout:
             self.error = NSError(
                 domain: "NIP46",
@@ -502,7 +499,9 @@ func checkSignerOnline() async throws -> Bool {
 
 ## Handling Auth Challenges
 
-Some signers (especially web-based ones) require authentication:
+Some signers (especially web-based ones) ask the user to authenticate in a browser before they answer a request. The request stays open while that happens: `connectionState` becomes `.authRequired(url)`, and the call that made the request returns once the user has authenticated and the signer has sent its answer. There is nothing to retry, and no error to catch.
+
+Show the URL while the state lasts:
 
 ```swift
 struct SignerAuthView: View {
@@ -522,21 +521,30 @@ struct SignerAuthView: View {
                     UIApplication.shared.open(url)
                 }
                 .buttonStyle(.borderedProminent)
-                
-                Button("I've Authenticated") {
-                    Task {
-                        // Retry the connection
-                        try? await signerManager.reconnect()
-                    }
-                }
-                .buttonStyle(.bordered)
-                .padding(.top)
             }
         }
         .padding()
     }
 }
 ```
+
+The user has five minutes from the challenge to authenticate, after which the request fails with `.timeout` and the state goes back to what it was. Change that with `signerManager.requestTimeouts.authentication`. Only `http` and `https` URLs are passed on.
+
+## Disconnecting and Logging Out
+
+```swift
+// Go offline. The pairing stays in the Keychain.
+await signerManager.disconnect()
+
+// Bring it back, later in this launch or at the next one.
+try await signerManager.reconnect()
+
+// End the pairing. The signer is told, and the connection and the client
+// key made for it are deleted from the Keychain.
+try await signerManager.logout()
+```
+
+After `logout()` there is nothing for `reconnect()` to restore. Connecting again takes a new `bunker://` or `nostrconnect://` URI, and gets a new client key.
 
 ## Automatic Reconnection
 
@@ -601,9 +609,10 @@ func handleSigningError(_ error: Error) {
     case .invalidResponse:
         showAlert("Invalid response from signer")
         
-    case .authRequired(let url):
-        // Open auth URL
-        UIApplication.shared.open(url)
+    case .authRequired:
+        // Not thrown by RemoteSignerManager, which keeps the request open
+        // and reports the URL through `connectionState` instead.
+        break
         
     case .secretMismatch:
         showAlert("Connection secret mismatch")
@@ -639,6 +648,8 @@ if let pubkey = signerManager.userPublicKey {
 ```
 
 ### 3. Handle Timeouts Gracefully
+
+A request the user may have to approve on their signer (signing, encrypting, decrypting) waits 90 seconds by default; `connect`, `get_public_key` and `ping` wait 30. Both are settable through `signerManager.requestTimeouts`. Cancelling the task that made a request ends the request with a `CancellationError`.
 
 ```swift
 func signWithTimeout(_ event: NIP46.UnsignedEvent) async throws -> NostrEvent {

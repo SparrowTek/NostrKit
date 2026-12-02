@@ -11,6 +11,7 @@
 import Foundation
 import Network
 import Synchronization
+import CoreNostr
 
 /// A scriptable relay: it records every text frame clients send and lets a
 /// test push frames back or kill the connections on demand.
@@ -18,15 +19,24 @@ final class LoopbackRelayServer: Sendable {
 
     private struct State {
         var connections: [NWConnection] = []
+        var unanswered: [NWConnection] = []
         var receivedFrames: [String] = []
         var acceptedCount = 0
+        var requestResponder: (@Sendable (_ subscriptionID: String, _ request: String) -> [String])?
+        var acceptsEvents = false
     }
 
     private let state = Mutex(State())
     private let listener: NWListener
     private let queue = DispatchQueue(label: "nostrkit.tests.loopback-relay")
+    private let leavesPlainHTTPUnanswered: Bool
 
-    init() throws {
+    /// - Parameter leavingPlainHTTPUnanswered: Whether a plain HTTP request —
+    ///   the pool's NIP-11 fetch — is left hanging instead of being hung up
+    ///   on, as with a relay whose web server is slow or stuck.
+    init(leavingPlainHTTPUnanswered: Bool = false) throws {
+        leavesPlainHTTPUnanswered = leavingPlainHTTPUnanswered
+
         let webSocket = NWProtocolWebSocket.Options()
         // `RelayService` confirms a connection, and keeps it alive, with pings.
         webSocket.autoReplyPing = true
@@ -84,6 +94,9 @@ final class LoopbackRelayServer: Sendable {
     func stop() {
         listener.cancel()
         dropConnections()
+        for connection in state.withLock({ $0.unanswered }) {
+            connection.cancel()
+        }
     }
 
     // MARK: - Scripting
@@ -91,7 +104,42 @@ final class LoopbackRelayServer: Sendable {
     /// Sends a text frame to the most recently connected client.
     func send(_ text: String) {
         guard let connection = state.withLock({ $0.connections.last }) else { return }
+        send(text, on: connection)
+    }
 
+    /// Has the relay answer every `REQ` by itself, the way a real one does.
+    ///
+    /// - Parameter responder: Given the id of the subscription a client
+    ///   asked for and the whole `REQ` frame it sent, returns the frames to
+    ///   send back to that client, in order: its stored events and then
+    ///   `EOSE`, say, or a `CLOSED`.
+    func answerRequests(
+        _ responder: @escaping @Sendable (_ subscriptionID: String, _ request: String) -> [String]
+    ) {
+        state.withLock { $0.requestResponder = responder }
+    }
+
+    /// Has the relay take every event a client publishes, and say so: an
+    /// `OK` for each `EVENT`.
+    func acceptEvents() {
+        state.withLock { $0.acceptsEvents = true }
+    }
+
+    /// The events clients have published, in order.
+    var publishedEvents: [NostrEvent] {
+        receivedFrames.compactMap(Self.publishedEvent(in:))
+    }
+
+    /// Has the relay answer every `REQ` with `events`, whatever was asked
+    /// for, and then say that is all it has.
+    func store(_ events: [NostrEvent]) {
+        answerRequests { subscription, _ in
+            events.compactMap { try? Self.eventFrame($0, subscription: subscription) }
+                + [Self.endOfStoredEventsFrame(subscription: subscription)]
+        }
+    }
+
+    private func send(_ text: String, on connection: NWConnection) {
         let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
         let context = NWConnection.ContentContext(identifier: "text", metadata: [metadata])
         connection.send(
@@ -143,11 +191,17 @@ final class LoopbackRelayServer: Sendable {
             case .failed:
                 // Not a WebSocket client — `RelayPool` also sends a plain
                 // HTTP NIP-11 request to a relay's address. Hang up so that
-                // request fails at once instead of waiting out its timeout.
-                connection.cancel()
+                // request fails at once instead of waiting out its timeout,
+                // unless the test is about exactly that wait.
+                if self.leavesPlainHTTPUnanswered {
+                    self.state.withLock { $0.unanswered.append(connection) }
+                } else {
+                    connection.cancel()
+                }
             case .cancelled:
                 self.state.withLock { state in
                     state.connections.removeAll { $0 === connection }
+                    state.unanswered.removeAll { $0 === connection }
                 }
             default:
                 break
@@ -163,13 +217,73 @@ final class LoopbackRelayServer: Sendable {
             let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
             if let content, metadata?.opcode == .text {
                 let text = String(decoding: content, as: UTF8.self)
-                self.state.withLock { $0.receivedFrames.append(text) }
+                let (responder, acceptsEvents) = self.state.withLock { state in
+                    state.receivedFrames.append(text)
+                    return (state.requestResponder, state.acceptsEvents)
+                }
+                if let responder, let subscriptionID = Self.requestedSubscriptionID(in: text) {
+                    for frame in responder(subscriptionID, text) {
+                        self.send(frame, on: connection)
+                    }
+                }
+                if acceptsEvents, let event = Self.publishedEvent(in: text) {
+                    self.send(#"["OK","\#(event.id)",true,""]"#, on: connection)
+                }
             }
 
             if error == nil {
                 self.receive(on: connection)
             }
         }
+    }
+}
+
+extension LoopbackRelayServer {
+    /// The subscription id of a client's `["REQ", <id>, <filter>…]` frame, or
+    /// `nil` if `frame` is something else.
+    fileprivate static func requestedSubscriptionID(in frame: String) -> String? {
+        guard let parts = try? JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [Any],
+              parts.count >= 2, parts[0] as? String == "REQ" else { return nil }
+        return parts[1] as? String
+    }
+
+    /// The event in a client's `["EVENT", <event>]` frame, or `nil` if
+    /// `frame` is something else.
+    fileprivate static func publishedEvent(in frame: String) -> NostrEvent? {
+        guard let parts = try? JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [Any],
+              parts.count == 2, parts[0] as? String == "EVENT",
+              let json = try? JSONSerialization.data(withJSONObject: parts[1]) else { return nil }
+        return try? JSONDecoder().decode(NostrEvent.self, from: json)
+    }
+
+    /// How many `REQ` frames clients have sent, for any subscription.
+    var requestCount: Int {
+        receivedFrames.count { Self.requestedSubscriptionID(in: $0) != nil }
+    }
+
+    /// The ids of the subscriptions clients have closed, in order.
+    var closedSubscriptionIDs: [String] {
+        receivedFrames.compactMap { frame in
+            guard let parts = try? JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [Any],
+                  parts.count == 2, parts[0] as? String == "CLOSE" else { return nil }
+            return parts[1] as? String
+        }
+    }
+
+    /// The ids of the subscriptions clients have asked for, in order.
+    var requestedSubscriptionIDs: [String] {
+        receivedFrames.compactMap(Self.requestedSubscriptionID(in:))
+    }
+
+    /// A relay's `["EVENT", <subscription>, <event>]` frame.
+    static func eventFrame(_ event: NostrEvent, subscription: String) throws -> String {
+        let json = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
+        return #"["EVENT","\#(subscription)",\#(json)]"#
+    }
+
+    /// A relay's `["EOSE", <subscription>]` frame.
+    static func endOfStoredEventsFrame(subscription: String) -> String {
+        #"["EOSE","\#(subscription)"]"#
     }
 }
 

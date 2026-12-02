@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Synchronization
 import CoreNostr
 
 // MARK: - Key Provider
@@ -125,6 +126,21 @@ public struct BunkerClientSession: Codable, Sendable, Identifiable, Equatable {
     /// Client canonical URL, when known.
     public var url: String?
 
+    /// A small image representing the client, when known.
+    ///
+    /// Like ``name`` and ``url`` this is whatever the client said about
+    /// itself. It labels the connection for the user and decides nothing.
+    public var image: String?
+
+    /// Relays the client said it listens on, when it said so: a
+    /// `nostrconnect://` URI names them, a `connect` request does not.
+    ///
+    /// The client goes on publishing its requests there, so the bunker
+    /// listens there for as long as the session exists — after a restart
+    /// too, which is why they are part of what a ``BunkerSessionStore``
+    /// persists.
+    public var relays: [String]
+
     /// When the client first connected.
     public let connectedAt: Date
 
@@ -140,6 +156,8 @@ public struct BunkerClientSession: Codable, Sendable, Identifiable, Equatable {
         requestedPermissions: [String] = [],
         name: String? = nil,
         url: String? = nil,
+        image: String? = nil,
+        relays: [String] = [],
         connectedAt: Date = Date(),
         lastActivityAt: Date = Date(),
         preferredScheme: NIP46EncryptionScheme = .nip44
@@ -149,9 +167,27 @@ public struct BunkerClientSession: Codable, Sendable, Identifiable, Equatable {
         self.requestedPermissions = requestedPermissions
         self.name = name
         self.url = url
+        self.image = image
+        self.relays = relays
         self.connectedAt = connectedAt
         self.lastActivityAt = lastActivityAt
         self.preferredScheme = preferredScheme
+    }
+
+    /// Decodes a session, reading one stored before sessions recorded their
+    /// relays or image as having none.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.clientPubkey = try container.decode(String.self, forKey: .clientPubkey)
+        self.grantedPermissions = try container.decode([String].self, forKey: .grantedPermissions)
+        self.requestedPermissions = try container.decode([String].self, forKey: .requestedPermissions)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url)
+        self.image = try container.decodeIfPresent(String.self, forKey: .image)
+        self.relays = try container.decodeIfPresent([String].self, forKey: .relays) ?? []
+        self.connectedAt = try container.decode(Date.self, forKey: .connectedAt)
+        self.lastActivityAt = try container.decode(Date.self, forKey: .lastActivityAt)
+        self.preferredScheme = try container.decode(NIP46EncryptionScheme.self, forKey: .preferredScheme)
     }
 
     /// Whether the granted permissions cover `method` (and, for
@@ -198,9 +234,19 @@ public actor InMemoryBunkerSessionStore: BunkerSessionStore {
 
 /// A request awaiting the user's approve/deny decision.
 public struct BunkerApprovalRequest: Sendable, Identifiable {
-    /// The NIP-46 request id — pass to `BunkerSigner.approve(requestID:)`
-    /// or `deny(requestID:)`.
+    /// Identifies this request to the signer — pass it to
+    /// `BunkerSigner.approve(requestID:)` or `deny(requestID:)`.
+    ///
+    /// The signer mints it, and no two requests share one. It is not the id
+    /// the client put on its request (``clientRequestID``): clients choose
+    /// those on their own, often from a short counter, so two clients can
+    /// and do pick the same one. A decision keyed by the client's id could
+    /// land on a different request than the one the user was shown.
     public let id: String
+
+    /// The id the client gave this request, which its response echoes.
+    /// Unique among that client's requests only.
+    public let clientRequestID: String
 
     /// Requesting client's transport pubkey.
     public let clientPubkey: String
@@ -226,12 +272,21 @@ public struct BunkerApprovalRequest: Sendable, Identifiable {
 
 /// Events the bunker surfaces to the app (approval prompts, connections,
 /// request outcomes). Consume via `BunkerSigner.events`.
+///
+/// A `requestID` on a request's outcome (`requestCompleted`,
+/// `requestDenied`, `requestFailed`) is the ``BunkerApprovalRequest/id`` of
+/// that request — the same value `approvalRequired` delivered, if the request
+/// was put to the user at all.
 public enum BunkerSignerEvent: Sendable {
     /// A new client established a session.
     case clientConnected(BunkerClientSession)
 
     /// A known client re-established its session.
     case clientReconnected(BunkerClientSession)
+
+    /// A client ended its session (`logout`). The session is gone: the
+    /// client's further requests are refused until it connects again.
+    case clientLoggedOut(BunkerClientSession)
 
     /// A request needs the user's decision. Respond with
     /// `approve(requestID:)` or `deny(requestID:)` before the approval
@@ -252,6 +307,10 @@ public enum BunkerSignerEvent: Sendable {
 
     /// A response could not be published to any relay after retries. The
     /// client will treat the request as timed out.
+    ///
+    /// Any response can fail this way, including ones no approval stands
+    /// behind (`connect`, `ping`), so `requestID` here is the id the client
+    /// gave its request (``BunkerApprovalRequest/clientRequestID``).
     case responsePublishFailed(requestID: String, clientPubkey: String)
 }
 
@@ -306,6 +365,18 @@ public struct BunkerConfiguration: Sendable {
     /// Total attempts to publish a response before reporting failure.
     public var responsePublishAttempts: Int
 
+    /// How many of one client's requests may wait for the user's decision at
+    /// a time. Further ones are refused at once, so a client cannot bury the
+    /// user in prompts.
+    public var maxPendingApprovalsPerClient: Int
+
+    /// How many responses a minute go to clients that have no session:
+    /// refusals, mostly, and pongs. Anyone who knows the signer's key can
+    /// make it publish one of those for every event they send, and learns
+    /// from the answer that the signer is online. Past this rate they get
+    /// silence.
+    public var maxUnknownClientResponsesPerMinute: Int
+
     public init(
         relays: [String],
         approvalTimeout: TimeInterval = 60,
@@ -315,7 +386,9 @@ public struct BunkerConfiguration: Sendable {
         autoApproveGrantedPermissions: Bool = true,
         requireSessionForPublicKey: Bool = true,
         connectPolicy: ConnectPolicy = .secretOrKnownClient,
-        responsePublishAttempts: Int = 3
+        responsePublishAttempts: Int = 3,
+        maxPendingApprovalsPerClient: Int = 10,
+        maxUnknownClientResponsesPerMinute: Int = 30
     ) {
         self.relays = relays
         self.approvalTimeout = approvalTimeout
@@ -326,6 +399,8 @@ public struct BunkerConfiguration: Sendable {
         self.requireSessionForPublicKey = requireSessionForPublicKey
         self.connectPolicy = connectPolicy
         self.responsePublishAttempts = responsePublishAttempts
+        self.maxPendingApprovalsPerClient = maxPendingApprovalsPerClient
+        self.maxUnknownClientResponsesPerMinute = maxUnknownClientResponsesPerMinute
     }
 }
 
@@ -339,6 +414,7 @@ public enum BunkerSignerError: Error, LocalizedError, Sendable, Equatable {
     case invalidNostrConnectURI
     case serializationFailed
     case publishFailed
+    case clientUnreachable
 
     public var errorDescription: String? {
         switch self {
@@ -354,6 +430,8 @@ public enum BunkerSignerError: Error, LocalizedError, Sendable, Equatable {
             return "Failed to serialize NIP-46 payload"
         case .publishFailed:
             return "Failed to publish response to any relay"
+        case .clientUnreachable:
+            return "None of the relays the client listens on could be reached"
         }
     }
 }
@@ -390,5 +468,123 @@ struct BoundedIDSet: Sendable {
 
     func contains(_ id: String) -> Bool {
         members.contains(id)
+    }
+}
+
+
+// MARK: - Token Bucket
+
+/// An allowance of so many events a minute, refilled continuously.
+struct TokenBucket: Sendable {
+    private let capacity: Double
+    private var available: Double
+    private var lastRefill: ContinuousClock.Instant
+
+    init(perMinute: Int) {
+        capacity = Double(max(0, perMinute))
+        available = capacity
+        lastRefill = ContinuousClock.now
+    }
+
+    /// Takes one event out of the allowance.
+    ///
+    /// - Returns: Whether there was one left to take.
+    mutating func consume() -> Bool {
+        let now = ContinuousClock.now
+        let elapsed = now - lastRefill
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        available = min(capacity, available + seconds / 60 * capacity)
+        lastRefill = now
+
+        guard available >= 1 else { return false }
+        available -= 1
+        return true
+    }
+}
+
+// MARK: - Event Broadcaster
+
+/// Fans a sequence of events out to any number of consumers.
+///
+/// Every consumer gets a stream of its own, so one of them going away — its
+/// task cancelled, its stream dropped — ends that stream and no other. A
+/// single shared `AsyncStream` cannot offer that: cancelling whoever is
+/// reading it finishes it for good, and whoever reads next is handed a
+/// stream that never yields.
+///
+/// Events sent while nobody is listening are kept, up to a limit, and handed
+/// to the next consumer to arrive. What is sent between a signer starting
+/// and its app beginning to read is not lost that way.
+final class EventBroadcaster<Element: Sendable>: Sendable {
+    private struct State {
+        var consumers: [UUID: AsyncStream<Element>.Continuation] = [:]
+        var undelivered: [Element] = []
+        var isFinished = false
+    }
+
+    private let state = Mutex(State())
+    private let undeliveredLimit: Int
+
+    /// - Parameter undeliveredLimit: How many events to keep while there is
+    ///   no consumer. Past that, the oldest are dropped.
+    init(undeliveredLimit: Int = 256) {
+        self.undeliveredLimit = max(1, undeliveredLimit)
+    }
+
+    /// A new stream of every event sent from here on, opening with whatever
+    /// was sent while there were no consumers.
+    func makeStream() -> AsyncStream<Element> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(of: Element.self)
+        continuation.onTermination = { [weak self] _ in
+            self?.state.withLock { $0.consumers[id] = nil }
+        }
+
+        let isFinished = state.withLock { state in
+            guard !state.isFinished else { return true }
+            for element in state.undelivered {
+                continuation.yield(element)
+            }
+            state.undelivered.removeAll()
+            state.consumers[id] = continuation
+            return false
+        }
+        if isFinished {
+            continuation.finish()
+        }
+        return stream
+    }
+
+    /// Delivers `element` to every consumer, or keeps it for the next one.
+    func send(_ element: Element) {
+        state.withLock { state in
+            guard !state.isFinished else { return }
+            guard !state.consumers.isEmpty else {
+                state.undelivered.append(element)
+                let excess = state.undelivered.count - undeliveredLimit
+                if excess > 0 {
+                    state.undelivered.removeFirst(excess)
+                }
+                return
+            }
+            for consumer in state.consumers.values {
+                consumer.yield(element)
+            }
+        }
+    }
+
+    /// Ends every consumer's stream, and any stream made afterwards.
+    func finish() {
+        let consumers = state.withLock { state in
+            state.isFinished = true
+            state.undelivered.removeAll()
+            defer { state.consumers.removeAll() }
+            return Array(state.consumers.values)
+        }
+        // Outside the lock: finishing a stream runs its termination handler,
+        // which takes the lock itself.
+        for consumer in consumers {
+            consumer.finish()
+        }
     }
 }

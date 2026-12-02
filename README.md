@@ -168,19 +168,21 @@ if let nip05 = profile.nip05 {
     )
 }
 
-// Update your profile
+// Update your profile, signing as the identity "main" in the key store.
+// Only the fields you name change: the rest of the profile stays as it is
+// on the relays. An empty string removes a field.
 try await profileManager.updateProfile(
-    keyPair: keyPair,
     name: "Alice",
     about: "Building on NOSTR",
     picture: "https://example.com/avatar.jpg",
-    nip05: "alice@example.com"
+    nip05: "alice@example.com",
+    using: "main"
 )
 
-// Batch fetch profiles
-let profiles = try await profileManager.fetchProfiles(
-    pubkeys: [pubkey1, pubkey2, pubkey3]
-)
+// Follow and unfollow. Each reads the contact list from the relays first,
+// and changes that one contact.
+try await profileManager.follow(pubkey, using: "main")
+try await profileManager.unfollow(pubkey, using: "main")
 ```
 
 ### ContentManager - Content Publishing
@@ -370,28 +372,34 @@ resilientService.onConnectionStateChange = { state in
 ### Encryption Manager
 
 ```swift
-let encryptionManager = EncryptionManager()
+let encryptionManager = EncryptionManager(keyStore: keyStore)
 
-// Encrypt a direct message (NIP-44)
+// Encrypt a direct message (NIP-44), as the identity "main"
 let encrypted = try await encryptionManager.encrypt(
-    plaintext: "Secret message",
+    message: "Secret message",
     to: recipientPubkey,
-    keyPair: keyPair
+    from: "main",
+    method: .nip44
 )
 
 // Decrypt a received message
 let decrypted = try await encryptionManager.decrypt(
-    ciphertext: encrypted,
+    content: encrypted,
     from: senderPubkey,
-    keyPair: keyPair
+    to: "main"
 )
 
-// Create a gift-wrapped event (NIP-59)
-let giftWrapped = try await encryptionManager.giftWrap(
+// Gift-wrap an event (NIP-59) and publish the wrap
+let wrapped = try await encryptionManager.giftWrap(
     event: event,
     to: recipientPubkey,
-    keyPair: keyPair
+    from: "main"
 )
+try await relayPool.publish(event: wrapped.giftWrapEvent)
+
+// Open one that was sent to you. The result is an unsigned event whose
+// author is the key that sealed it.
+let rumor = try await encryptionManager.unwrapGift(received, using: "main")
 ```
 
 ## Architecture

@@ -273,12 +273,19 @@ public actor ProfileManager {
         case interests = "interests"
         case emojis = "emojis"
         
+        /// The event kind NIP-51 assigns the list.
+        ///
+        /// These are replaceable kinds: a user has one event of each, and a
+        /// new one takes the old one's place. Two lists sharing a kind would
+        /// overwrite each other every time either was saved.
         var eventKind: Int {
             switch self {
-            case .mute, .pin:
+            case .mute:
                 return 10000
-            case .bookmark:
+            case .pin:
                 return 10001
+            case .bookmark:
+                return 10003
             case .communities:
                 return 10004
             case .publicChats:
@@ -313,6 +320,32 @@ public actor ProfileManager {
             case emoji(shortcode: String, url: String)
             case community(id: String, relay: String?)
             
+            /// The tag this item is written as — among a list's public tags,
+            /// or in the encrypted array of its private ones.
+            var tag: [String] {
+                switch self {
+                case .pubkey(let pubkey, let relay, let petname):
+                    // Positional: a petname is the fourth element, so the
+                    // relay before it is written even when there is none.
+                    if let petname {
+                        return ["p", pubkey, relay ?? "", petname]
+                    }
+                    return relay.map { ["p", pubkey, $0] } ?? ["p", pubkey]
+                case .event(let eventId, let relay):
+                    return relay.map { ["e", eventId, $0] } ?? ["e", eventId]
+                case .hashtag(let hashtag):
+                    return ["t", hashtag]
+                case .relay(let url):
+                    return ["relay", url]
+                case .word(let word):
+                    return ["word", word]
+                case .emoji(let shortcode, let url):
+                    return ["emoji", shortcode, url]
+                case .community(let id, let relay):
+                    return relay.map { ["a", id, $0] } ?? ["a", id]
+                }
+            }
+            
             /// Initialize from a tag array
             init?(fromTag tag: [String]) {
                 guard tag.count >= 2 else { return nil }
@@ -330,7 +363,9 @@ public actor ProfileManager {
                 case "t":
                     self = .hashtag(tag[1])
                     
-                case "r":
+                // NIP-51 writes a relay as "relay". "r" is what this library
+                // wrote before, and is still read.
+                case "relay", "r":
                     self = .relay(tag[1])
                     
                 case "word":
@@ -372,11 +407,40 @@ public actor ProfileManager {
     private let relayPool: RelayPool
     private let eventCache: EventCache
     private let keyStore: SecureKeyStore?
-    private var profileCache: [PublicKey: Profile] = [:]
+    private var profileCache: [PublicKey: Cached<Profile>] = [:]
     private var nip05Cache: [String: NIP05Verification] = [:]
-    private var contactListCache: [PublicKey: ContactList] = [:]
-    private var userListsCache: [PublicKey: [ListType: UserList]] = [:]
+    private var contactListCache: [PublicKey: Cached<ContactList>] = [:]
+    
+    /// For each list type that was asked about: the list, or `nil` if the
+    /// user is known not to have one.
+    private var userListsCache: [PublicKey: [ListType: Cached<UserList?>]] = [:]
     private let cacheExpiration: TimeInterval = 3600 // 1 hour
+    
+    /// How long relays are given to answer a lookup, in seconds. A lookup
+    /// returns sooner, as soon as every relay has answered.
+    private var lookupTimeout: TimeInterval = 5
+    
+    /// Changes how long relays are given to answer a lookup. For tests, which
+    /// would otherwise wait out the whole of it for each relay that is made
+    /// to stay silent.
+    func setLookupTimeout(_ timeout: TimeInterval) {
+        lookupTimeout = timeout
+    }
+    
+    /// Something that was fetched, and when.
+    ///
+    /// How long a cached value is good for goes by when it was fetched. The
+    /// date inside it is another matter: a profile says when it was last
+    /// edited, which for most profiles is long ago, and does not make it any
+    /// less current.
+    private struct Cached<Value: Sendable>: Sendable {
+        let value: Value
+        let fetchedAt = Date()
+        
+        func isFresh(for lifetime: TimeInterval) -> Bool {
+            Date().timeIntervalSince(fetchedAt) < lifetime
+        }
+    }
     
     // MARK: - Initialization
     
@@ -404,8 +468,8 @@ public actor ProfileManager {
         // Check cache first
         if !forceRefresh,
            let cached = profileCache[pubkey],
-           cached.lastUpdated.timeIntervalSinceNow > -cacheExpiration {
-            return cached
+           cached.isFresh(for: cacheExpiration) {
+            return cached.value
         }
         
         // Create filter for metadata events
@@ -416,30 +480,42 @@ public actor ProfileManager {
         )
         
         // Subscribe to relays
-        let events = try await relayPool.subscribe(
-            filters: [filter],
-            timeout: 5.0
+        let (events, isComplete) = try await relayPool.fetchStoredEvents(
+            matching: [filter],
+            timeout: lookupTimeout
         )
         
         // Find the most recent metadata event
         let metadataEvent = events
-            .filter { $0.kind == 0 }
-            .sorted { $0.createdAt > $1.createdAt }
-            .first
+            .filter { $0.kind == 0 && $0.pubkey == pubkey }
+            .max { $0.createdAt < $1.createdAt }
         
         if let event = metadataEvent,
            let profile = Profile(from: event) {
-            profileCache[pubkey] = profile
+            profileCache[pubkey] = Cached(value: profile)
             return profile
         }
         
-        // Return empty profile if not found
+        // Return empty profile if not found. It is only remembered as
+        // missing if every relay said so: one that was merely slow may have
+        // it the next time.
         let emptyProfile = Profile(pubkey: pubkey)
-        profileCache[pubkey] = emptyProfile
+        if isComplete {
+            profileCache[pubkey] = Cached(value: emptyProfile)
+        }
         return emptyProfile
     }
     
     /// Updates the current user's profile
+    ///
+    /// Only the fields that are given change. The rest of the profile stays
+    /// as it is on the relays, including fields other apps put there that
+    /// this library has no name for. To remove a field, set it to an empty
+    /// string.
+    ///
+    /// - Throws: `NostrError.networkError` if the profile as it now stands
+    ///   could not be read: not every relay answered, and none that did has
+    ///   it. Publishing then would replace a profile sight unseen.
     /// - Parameters:
     ///   - name: Username
     ///   - displayName: Display name
@@ -474,40 +550,107 @@ public actor ProfileManager {
         
         let keyPair = try await keyStore.retrieve(identity: identity)
         
-        // Create profile
-        let profile = Profile(
-            pubkey: keyPair.publicKey,
-            name: name,
-            displayName: displayName,
-            about: about,
-            picture: picture,
-            banner: banner,
-            website: website,
-            lud06: lud06,
-            lud16: lud16,
-            nip05: nip05,
-            bot: bot,
-            additionalFields: additionalFields
-        )
+        // What is to change
+        let given: [String: Any?] = [
+            "name": name,
+            "display_name": displayName,
+            "about": about,
+            "picture": picture,
+            "banner": banner,
+            "website": website,
+            "lud06": lud06,
+            "lud16": lud16,
+            "nip05": nip05,
+            "bot": bot
+        ]
+        var changes: [String: Any] = additionalFields
+        for (field, value) in given {
+            if let value {
+                changes[field] = value
+            }
+        }
+        
+        // A profile event replaces the one before it whole, so the new one
+        // starts from the old.
+        let current = try await currentEvent(ofKind: 0, by: keyPair.publicKey)
         
         // Create metadata event
-        var event = NostrEvent(
+        let event = try keyPair.signEvent(NostrEvent(
             pubkey: keyPair.publicKey,
-            createdAt: Date(),
+            createdAt: Self.replacementDate(after: current),
             kind: 0,
-            tags: [],
-            content: try profile.toJSON()
-        )
-        
-        event = try keyPair.signEvent(event)
+            tags: current?.tags ?? [],
+            content: try Self.profileContent(changing: changes, in: current?.content)
+        ))
         
         // Publish to relays
         try await relayPool.publish(event: event)
         
         // Update cache
-        profileCache[keyPair.publicKey] = profile
+        if let profile = Profile(from: event) {
+            profileCache[keyPair.publicKey] = Cached(value: profile)
+        }
         
         return event
+    }
+    
+    /// The content of a profile event: the profile whose content is
+    /// `current`, with `changes` made to it.
+    ///
+    /// Fields that are not named in `changes` are carried over whatever they
+    /// hold. A field changed to an empty string is removed.
+    static func profileContent(changing changes: [String: Any], in current: String?) throws -> String {
+        var profile = current
+            .flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
+        
+        for (field, value) in changes {
+            if let text = value as? String, text.isEmpty {
+                profile.removeValue(forKey: field)
+            } else {
+                profile[field] = value
+            }
+        }
+        
+        let data = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+    
+    // MARK: - Replacing Events
+    
+    /// The newest event of a replaceable kind by `author` that the pool's
+    /// relays hold: the one a new event of that kind would take the place
+    /// of.
+    ///
+    /// - Returns: The event, or `nil` if every relay says there is none.
+    /// - Throws: `NostrError.networkError` if none was found and not every
+    ///   relay finished answering. Whether there is one cannot then be told,
+    ///   and what is built on "there is none" would erase it.
+    private func currentEvent(ofKind kind: Int, by author: PublicKey) async throws -> NostrEvent? {
+        let (events, isComplete) = try await relayPool.fetchStoredEvents(
+            matching: [Filter(authors: [author], kinds: [kind], limit: 1)],
+            timeout: lookupTimeout
+        )
+        
+        let newest = events
+            .filter { $0.kind == kind && $0.pubkey == author }
+            .max { $0.createdAt < $1.createdAt }
+        
+        guard newest != nil || isComplete else {
+            throw NostrError.networkError(
+                operation: .receive,
+                reason: "Not every relay answered, and none that did has an event of kind \(kind) to build on"
+            )
+        }
+        return newest
+    }
+    
+    /// When an event that replaces `current` is to be dated: now, and in any
+    /// case later than the event it replaces. Relays keep the newer of two,
+    /// and two edits in the same second, or an earlier one made with a clock
+    /// that ran ahead, would otherwise leave the old one standing.
+    static func replacementDate(after current: NostrEvent?) -> Date {
+        guard let current else { return Date() }
+        return max(Date(), Date(timeIntervalSince1970: TimeInterval(current.createdAt + 1)))
     }
     
     // MARK: - NIP-05 Verification
@@ -598,7 +741,11 @@ public actor ProfileManager {
     /// - Parameters:
     ///   - pubkey: The user's public key
     ///   - forceRefresh: Whether to bypass cache
-    /// - Returns: The contact list
+    /// - Returns: The contact list. It is empty if every relay says the user
+    ///   has none.
+    /// - Throws: `NostrError.networkError` if no contact list was found and
+    ///   not every relay answered. "Could not find out" is not "follows no
+    ///   one", and a list built on the mistake would replace the real one.
     public func fetchContactList(
         pubkey: PublicKey,
         forceRefresh: Bool = false
@@ -606,45 +753,37 @@ public actor ProfileManager {
         // Check cache
         if !forceRefresh,
            let cached = contactListCache[pubkey],
-           cached.lastUpdated.timeIntervalSinceNow > -cacheExpiration {
-            return cached
+           cached.isFresh(for: cacheExpiration) {
+            return cached.value
         }
         
-        // Create filter for contact list events
-        let filter = Filter(
-            authors: [pubkey],
-            kinds: [3],
-            limit: 1
-        )
-        
-        // Subscribe to relays
-        let events = try await relayPool.subscribe(
-            filters: [filter],
-            timeout: 5.0
-        )
-        
         // Find the most recent contact list
-        let contactEvent = events
-            .filter { $0.kind == 3 }
-            .sorted { $0.createdAt > $1.createdAt }
-            .first
-        
-        if let event = contactEvent,
+        if let event = try await currentEvent(ofKind: 3, by: pubkey),
            let contactList = ContactList(from: event) {
-            contactListCache[pubkey] = contactList
+            contactListCache[pubkey] = Cached(value: contactList)
             return contactList
         }
         
         // Return empty contact list if not found
         let emptyList = ContactList(pubkey: pubkey)
-        contactListCache[pubkey] = emptyList
+        contactListCache[pubkey] = Cached(value: emptyList)
         return emptyList
     }
     
     /// Updates the current user's contact list
+    ///
+    /// `contacts` is the whole list: whoever is not in it is unfollowed. To
+    /// add or remove one contact, ``follow(_:using:)`` and
+    /// ``unfollow(_:using:)`` are safer, because they start from the list as
+    /// it stands on the relays rather than from a copy.
+    ///
+    /// What the present list says about a contact that stays — a relay, a
+    /// pet name — is kept, as is anything else the list carries.
+    ///
     /// - Parameters:
     ///   - contacts: Set of public keys to follow
-    ///   - relayList: Relay usage preferences
+    ///   - relayList: Relay usage preferences. If empty, the list's present
+    ///     ones are kept.
     ///   - identity: Identity to use for signing
     /// - Returns: The contact list event
     @discardableResult
@@ -659,51 +798,124 @@ public actor ProfileManager {
         
         let keyPair = try await keyStore.retrieve(identity: identity)
         
-        // Create tags for contacts
-        let tags = contacts.map { pubkey in
-            ["p", pubkey]
-        }
+        // The list as it stands, to carry over what it says. The caller has
+        // named everyone who is to be on it, so not being able to read it is
+        // no reason not to publish.
+        let current = try? await currentEvent(ofKind: 3, by: keyPair.publicKey)
         
-        // Create relay list content
-        var relayJson: [String: [String: Bool]] = [:]
-        for (relay, usage) in relayList {
-            relayJson[relay] = [
-                "read": usage.read,
-                "write": usage.write
-            ]
-        }
-        
-        let content: String
-        if !relayJson.isEmpty {
-            let data = try JSONSerialization.data(withJSONObject: relayJson, options: .sortedKeys)
-            content = String(data: data, encoding: .utf8) ?? ""
-        } else {
-            content = ""
-        }
-        
-        // Create contact list event
-        var event = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: 3,
-            tags: tags,
-            content: content
+        return try await publishContactList(
+            Self.contactListEvent(contacts: contacts, relayList: relayList, replacing: current, keyPair: keyPair)
         )
+    }
+    
+    /// Follows a user: adds them to the current user's contact list.
+    ///
+    /// The list is read from the relays first, and nothing is published if
+    /// the user is on it already.
+    ///
+    /// - Parameters:
+    ///   - pubkey: The public key to follow
+    ///   - identity: Identity to use for signing
+    /// - Throws: `NostrError.networkError` if the contact list as it now
+    ///   stands could not be read. Adding one contact to a list that could
+    ///   not be seen would publish a list of one.
+    public func follow(
+        _ pubkey: PublicKey,
+        using identity: String
+    ) async throws {
+        try Validation.validatePublicKey(pubkey)
+        try await changeContacts(using: identity) { $0.insert(pubkey) }
+    }
+    
+    /// Unfollows a user: removes them from the current user's contact list.
+    ///
+    /// The list is read from the relays first, and nothing is published if
+    /// the user is not on it.
+    ///
+    /// - Parameters:
+    ///   - pubkey: The public key to unfollow
+    ///   - identity: Identity to use for signing
+    /// - Throws: `NostrError.networkError` if the contact list as it now
+    ///   stands could not be read.
+    public func unfollow(
+        _ pubkey: PublicKey,
+        using identity: String
+    ) async throws {
+        try await changeContacts(using: identity) { $0.remove(pubkey) }
+    }
+    
+    /// Makes a change to the contact list as it stands on the relays.
+    private func changeContacts(
+        using identity: String,
+        _ change: (inout Set<PublicKey>) -> Void
+    ) async throws {
+        guard let keyStore = keyStore else {
+            throw NostrError.configurationError(message: "KeyStore required for contact list updates")
+        }
         
-        event = try keyPair.signEvent(event)
+        let keyPair = try await keyStore.retrieve(identity: identity)
+        let current = try await currentEvent(ofKind: 3, by: keyPair.publicKey)
         
+        let contacts = current.flatMap(ContactList.init(from:))?.contacts ?? []
+        var changed = contacts
+        change(&changed)
+        guard changed != contacts else { return }
+        
+        try await publishContactList(
+            Self.contactListEvent(contacts: changed, relayList: [:], replacing: current, keyPair: keyPair)
+        )
+    }
+    
+    @discardableResult
+    private func publishContactList(_ event: NostrEvent) async throws -> NostrEvent {
         // Publish to relays
         try await relayPool.publish(event: event)
         
         // Update cache
-        let contactList = ContactList(
-            pubkey: keyPair.publicKey,
-            contacts: contacts,
-            relayList: relayList
-        )
-        contactListCache[keyPair.publicKey] = contactList
+        if let contactList = ContactList(from: event) {
+            contactListCache[event.pubkey] = Cached(value: contactList)
+        }
         
         return event
+    }
+    
+    /// The contact list event for following `contacts`, built on the one it
+    /// replaces.
+    ///
+    /// A contact who was on the list keeps their tag as it is, relay and pet
+    /// name included; a new one is added with nothing but their key. Tags
+    /// that are not contacts are kept, and so is the content unless
+    /// `relayList` has something to put in its place.
+    static func contactListEvent(
+        contacts: Set<PublicKey>,
+        relayList: [String: ContactList.RelayUsage],
+        replacing current: NostrEvent?,
+        keyPair: KeyPair
+    ) throws -> NostrEvent {
+        var listed: Set<PublicKey> = []
+        var tags = (current?.tags ?? []).filter { tag in
+            guard tag.first == "p" else { return true }
+            // A contact is on the list once.
+            return tag.count >= 2 && contacts.contains(tag[1]) && listed.insert(tag[1]).inserted
+        }
+        tags += contacts.subtracting(listed).sorted().map { ["p", $0] }
+        
+        // Create relay list content
+        var content = current?.content ?? ""
+        if !relayList.isEmpty {
+            let relayJson = relayList.mapValues { ["read": $0.read, "write": $0.write] }
+            let data = try JSONSerialization.data(withJSONObject: relayJson, options: [.sortedKeys, .withoutEscapingSlashes])
+            content = String(decoding: data, as: UTF8.self)
+        }
+        
+        // Create contact list event
+        return try keyPair.signEvent(NostrEvent(
+            pubkey: keyPair.publicKey,
+            createdAt: replacementDate(after: current),
+            kind: 3,
+            tags: tags,
+            content: content
+        ))
     }
     
     // MARK: - User Lists (NIP-51)
@@ -719,55 +931,43 @@ public actor ProfileManager {
         types: [ListType]? = nil,
         forceRefresh: Bool = false
     ) async throws -> [ListType: UserList] {
-        // Check cache
-        if !forceRefresh,
-           let cached = userListsCache[pubkey] {
-            if let types = types {
-                return cached.filter { types.contains($0.key) }
+        let wanted = types ?? ListType.allCases
+        
+        // What is cached, and what has to be asked for. A type that was
+        // never asked about is not a list the user does not have.
+        var lists: [ListType: UserList] = [:]
+        var missing: [ListType] = []
+        for type in wanted {
+            if !forceRefresh, let cached = userListsCache[pubkey]?[type], cached.isFresh(for: cacheExpiration) {
+                lists[type] = cached.value
+            } else {
+                missing.append(type)
             }
-            return cached
         }
-        
-        // Determine kinds to fetch
-        let kinds: [Int]
-        if let types = types {
-            kinds = Array(Set(types.map { $0.eventKind }))
-        } else {
-            kinds = Array(Set(ListType.allCases.map { $0.eventKind }))
-        }
-        
-        // Create filter
-        let filter = Filter(
-            authors: [pubkey],
-            kinds: kinds
-        )
+        guard !missing.isEmpty else { return lists }
         
         // Subscribe to relays
-        let events = try await relayPool.subscribe(
-            filters: [filter],
-            timeout: 5.0
+        let (events, isComplete) = try await relayPool.fetchStoredEvents(
+            matching: [Filter(authors: [pubkey], kinds: missing.map(\.eventKind))],
+            timeout: lookupTimeout
         )
         
         // Parse lists
-        var lists: [ListType: UserList] = [:]
-        
-        for listType in ListType.allCases {
-            guard kinds.contains(listType.eventKind) else { continue }
-            
+        for type in missing {
             // Find most recent event for this list type
             let event = events
-                .filter { $0.kind == listType.eventKind }
-                .sorted { $0.createdAt > $1.createdAt }
-                .first
+                .filter { $0.kind == type.eventKind && $0.pubkey == pubkey }
+                .max { $0.createdAt < $1.createdAt }
             
-            if let event = event {
-                let list = try parseUserList(from: event, type: listType)
-                lists[listType] = list
+            if let event {
+                let list = try parseUserList(from: event, type: type)
+                lists[type] = list
+                userListsCache[pubkey, default: [:]][type] = Cached(value: list)
+            } else if isComplete {
+                // Every relay says there is none.
+                userListsCache[pubkey, default: [:]][type] = Cached(value: nil)
             }
         }
-        
-        // Update cache
-        userListsCache[pubkey] = lists
         
         return lists
     }
@@ -777,7 +977,9 @@ public actor ProfileManager {
     ///   - type: The list type
     ///   - items: List items
     ///   - name: Optional list name
-    ///   - encrypted: Whether to encrypt the list
+    ///   - encrypted: Whether to keep the items private. They are then encrypted
+    ///     to the list's own author and left out of the event's public tags;
+    ///     if they cannot be encrypted, nothing is published.
     ///   - identity: Identity to use for signing
     /// - Returns: The list event
     @discardableResult
@@ -793,115 +995,7 @@ public actor ProfileManager {
         }
         
         let keyPair = try await keyStore.retrieve(identity: identity)
-        
-        // Create tags
-        var tags: [[String]] = []
-        
-        // Add d-tag for replaceable lists
-        if type.eventKind >= 30000 {
-            tags.append(["d", type.rawValue])
-        }
-        
-        // Add name tag if provided
-        if let name = name {
-            tags.append(["name", name])
-        }
-        
-        // Add items as tags
-        for item in items {
-            switch item {
-            case .pubkey(let pubkey, let relay, let petname):
-                var tag = ["p", pubkey]
-                if let relay = relay { tag.append(relay) }
-                if let petname = petname { tag.append(petname) }
-                tags.append(tag)
-                
-            case .event(let eventId, let relay):
-                var tag = ["e", eventId]
-                if let relay = relay { tag.append(relay) }
-                tags.append(tag)
-                
-            case .hashtag(let hashtag):
-                tags.append(["t", hashtag])
-                
-            case .relay(let relay):
-                tags.append(["r", relay])
-                
-            case .word(let word):
-                tags.append(["word", word])
-                
-            case .emoji(let shortcode, let url):
-                tags.append(["emoji", shortcode, url])
-                
-            case .community(let id, let relay):
-                var tag = ["a", id]
-                if let relay = relay { tag.append(relay) }
-                tags.append(tag)
-            }
-        }
-        
-        // Create content - encrypt items if requested
-        var content = ""
-        if encrypted {
-            // Encrypt all items using NIP-04 (self-encrypted)
-            do {
-                var tags = items.map { item -> [String] in
-                    switch item {
-                    case .pubkey(let pubkey, let relay, let petname):
-                        var tag = ["p", pubkey]
-                        if let relay = relay { tag.append(relay) }
-                        if let petname = petname {
-                            if relay == nil { tag.append("") }
-                            tag.append(petname)
-                        }
-                        return tag
-                    case .event(let eventId, let relay):
-                        var tag = ["e", eventId]
-                        if let relay = relay { tag.append(relay) }
-                        return tag
-                    case .hashtag(let hashtag):
-                        return ["t", hashtag]
-                    case .relay(let url):
-                        return ["r", url]
-                    case .word(let word):
-                        return ["word", word]
-                    case .emoji(let shortcode, let url):
-                        return ["emoji", shortcode, url]
-                    case .community(let id, let relay):
-                        var tag = ["a", id]
-                        if let relay = relay { tag.append(relay) }
-                        return tag
-                    }
-                }
-                
-                let jsonData = try JSONSerialization.data(withJSONObject: tags)
-                let jsonString = String(decoding: jsonData, as: UTF8.self)
-                
-                let sharedSecret = try keyPair.getSharedSecret(with: keyPair.publicKey)
-                content = try NostrCrypto.encryptMessage(jsonString, with: sharedSecret)
-                
-                // Clear items from tags when encrypted
-                tags = tags.filter { tag in
-                    guard let first = tag.first else { return true }
-                    return !["p", "e", "t", "r", "word", "emoji", "a"].contains(first)
-                }
-            } catch {
-                // If encryption fails, fall back to public list
-                cryptoLogger.warning("ProfileManager failed to encrypt list items: \(error)")
-                content = ""
-            }
-        }
-        
-        // Create event
-        var event = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: type.eventKind,
-            tags: tags,
-            content: content
-        )
-        
-        event = try keyPair.signEvent(event)
+        let event = try Self.listEvent(type: type, items: items, name: name, encrypted: encrypted, keyPair: keyPair)
         
         // Publish to relays
         try await relayPool.publish(event: event)
@@ -915,10 +1009,7 @@ public actor ProfileManager {
             encrypted: encrypted
         )
         
-        if userListsCache[keyPair.publicKey] == nil {
-            userListsCache[keyPair.publicKey] = [:]
-        }
-        userListsCache[keyPair.publicKey]![type] = userList
+        userListsCache[keyPair.publicKey, default: [:]][type] = Cached(value: userList)
         
         return event
     }
@@ -926,6 +1017,11 @@ public actor ProfileManager {
     // MARK: - Convenience Methods
     
     /// Checks if a user is muted
+    ///
+    /// Only the public part of the mute list can be looked at here. A user
+    /// who was muted privately — the part of the list only its owner can
+    /// decrypt — is not reported as muted.
+    ///
     /// - Parameters:
     ///   - pubkey: The pubkey to check
     ///   - by: The user doing the muting
@@ -950,80 +1046,206 @@ public actor ProfileManager {
     }
     
     /// Adds a user to the mute list
+    ///
+    /// The list is read from the relays first and the user added to it, in
+    /// its public part. Everything else on the list stays as it is: the
+    /// other entries, public and private, and tags this library has no name
+    /// for.
+    ///
     /// - Parameters:
     ///   - pubkey: The pubkey to mute
     ///   - identity: Identity to use for signing
+    /// - Throws: `NostrError.networkError` if the mute list as it now stands
+    ///   could not be read. Adding to a list that could not be seen would
+    ///   publish a list of one.
     public func mute(
         _ pubkey: PublicKey,
         using identity: String
+    ) async throws {
+        try Validation.validatePublicKey(pubkey)
+        try await changeMuteList(using: identity) { current, keyPair in
+            try Self.muteListEvent(muting: pubkey, in: current, keyPair: keyPair)
+        }
+    }
+    
+    /// Removes a user from the mute list
+    ///
+    /// The list is read from the relays first and the user removed from it,
+    /// from its public part and from its private one. Everything else on the
+    /// list stays as it is.
+    ///
+    /// - Parameters:
+    ///   - pubkey: The pubkey to unmute
+    ///   - identity: Identity to use for signing
+    /// - Throws: `NostrError.networkError` if the mute list as it now stands
+    ///   could not be read.
+    public func unmute(
+        _ pubkey: PublicKey,
+        using identity: String
+    ) async throws {
+        try await changeMuteList(using: identity) { current, keyPair in
+            try Self.muteListEvent(unmuting: pubkey, in: current, keyPair: keyPair)
+        }
+    }
+    
+    /// Publishes the mute list that `change` makes of the one on the relays,
+    /// if it makes a different one.
+    private func changeMuteList(
+        using identity: String,
+        _ change: (_ current: NostrEvent?, _ keyPair: KeyPair) throws -> NostrEvent?
     ) async throws {
         guard let keyStore = keyStore else {
             throw NostrError.configurationError(message: "KeyStore required for muting")
         }
         
         let keyPair = try await keyStore.retrieve(identity: identity)
+        let current = try await currentEvent(ofKind: ListType.mute.eventKind, by: keyPair.publicKey)
         
-        // Get current mute list
-        let lists = try await fetchUserLists(
-            pubkey: keyPair.publicKey,
-            types: [.mute]
-        )
+        guard let event = try change(current, keyPair) else { return }
         
-        var items = lists[.mute]?.items ?? []
+        // Publish to relays
+        try await relayPool.publish(event: event)
         
-        // Add if not already muted
-        let alreadyMuted = items.contains { item in
-            if case .pubkey(let mutedPubkey, _, _) = item {
-                return mutedPubkey == pubkey
-            }
-            return false
-        }
-        
-        if !alreadyMuted {
-            items.append(.pubkey(pubkey, relay: nil, petname: nil))
-            try await updateUserList(
-                type: .mute,
-                items: items,
-                using: identity
-            )
-        }
+        // Update cache
+        userListsCache[keyPair.publicKey, default: [:]][.mute] = Cached(value: try parseUserList(from: event, type: .mute))
     }
     
-    /// Removes a user from the mute list
-    /// - Parameters:
-    ///   - pubkey: The pubkey to unmute
-    ///   - identity: Identity to use for signing
-    public func unmute(
-        _ pubkey: PublicKey,
-        using identity: String
-    ) async throws {
-        guard let keyStore = keyStore else {
-            throw NostrError.configurationError(message: "KeyStore required for unmuting")
-        }
+    /// The mute list with `pubkey` added to it, or `nil` if `pubkey` is on
+    /// it already, in public or in private.
+    static func muteListEvent(
+        muting pubkey: PublicKey,
+        in current: NostrEvent?,
+        keyPair: KeyPair
+    ) throws -> NostrEvent? {
+        let isEntry: ([String]) -> Bool = { $0.count >= 2 && $0[0] == "p" && $0[1] == pubkey }
+        let tags = current?.tags ?? []
         
-        let keyPair = try await keyStore.retrieve(identity: identity)
+        // The private part is only looked at. If it cannot be read, the
+        // worst that follows is someone muted twice.
+        let privateTags = current.flatMap { try? privateTags(in: $0.content, keyPair: keyPair) } ?? []
+        guard !tags.contains(where: isEntry), !privateTags.contains(where: isEntry) else { return nil }
         
-        // Get current mute list
-        let lists = try await fetchUserLists(
+        return try keyPair.signEvent(NostrEvent(
             pubkey: keyPair.publicKey,
-            types: [.mute]
-        )
+            createdAt: replacementDate(after: current),
+            kind: ListType.mute.eventKind,
+            tags: tags + [["p", pubkey]],
+            content: current?.content ?? ""
+        ))
+    }
+    
+    /// The mute list with `pubkey` taken off it, or `nil` if `pubkey` is not
+    /// on it.
+    ///
+    /// - Throws: If `pubkey` is not in the public part and the private part
+    ///   cannot be decrypted: it cannot then be told whether there is
+    ///   anything to take off.
+    static func muteListEvent(
+        unmuting pubkey: PublicKey,
+        in current: NostrEvent?,
+        keyPair: KeyPair
+    ) throws -> NostrEvent? {
+        guard let current else { return nil }
+        let isEntry: ([String]) -> Bool = { $0.count >= 2 && $0[0] == "p" && $0[1] == pubkey }
         
-        var items = lists[.mute]?.items ?? []
+        let tags = current.tags.filter { !isEntry($0) }
+        var content = current.content
         
-        // Remove from list
-        items.removeAll { item in
-            if case .pubkey(let mutedPubkey, _, _) = item {
-                return mutedPubkey == pubkey
+        // The private part is rewritten only if the entry is in it. What
+        // need not be touched is not put through a decryption and back.
+        if !content.isEmpty {
+            do {
+                let privateTags = try privateTags(in: content, keyPair: keyPair)
+                let remaining = privateTags.filter { !isEntry($0) }
+                if remaining.count != privateTags.count {
+                    let json = String(decoding: try JSONSerialization.data(withJSONObject: remaining), as: UTF8.self)
+                    content = try keyPair.encryptNIP44(message: json, to: keyPair.publicKey)
+                }
+            } catch where tags.count != current.tags.count {
+                // Unreadable, but the entry was in the public part, and that
+                // much can be done.
             }
-            return false
         }
         
-        try await updateUserList(
-            type: .mute,
-            items: items,
-            using: identity
-        )
+        guard tags.count != current.tags.count || content != current.content else { return nil }
+        
+        return try keyPair.signEvent(NostrEvent(
+            pubkey: keyPair.publicKey,
+            createdAt: replacementDate(after: current),
+            kind: ListType.mute.eventKind,
+            tags: tags,
+            content: content
+        ))
+    }
+    
+    // MARK: - List Events
+    
+    /// Builds the signed event for a list.
+    ///
+    /// A list keeps its items in its tags, where anyone can read them, or in
+    /// its content, encrypted to the list's own author (NIP-51). With
+    /// `encrypted` all of them go into the content and none into the tags.
+    /// If they cannot be encrypted this throws: a list its owner asked to
+    /// keep private is not published in the clear instead.
+    static func listEvent(
+        type: ListType,
+        items: [UserList.ListItem],
+        name: String?,
+        encrypted: Bool,
+        keyPair: KeyPair
+    ) throws -> NostrEvent {
+        var tags: [[String]] = []
+        
+        // Add d-tag for replaceable lists
+        if type.eventKind >= 30000 {
+            tags.append(["d", type.rawValue])
+        }
+        
+        // Add name tag if provided
+        if let name {
+            tags.append(["name", name])
+        }
+        
+        let itemTags = items.map(\.tag)
+        var content = ""
+        if encrypted {
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: itemTags), as: UTF8.self)
+            content = try keyPair.encryptNIP44(message: json, to: keyPair.publicKey)
+        } else {
+            tags += itemTags
+        }
+        
+        return try keyPair.signEvent(NostrEvent(
+            pubkey: keyPair.publicKey,
+            createdAt: Date(),
+            kind: type.eventKind,
+            tags: tags,
+            content: content
+        ))
+    }
+    
+    /// Reads the private items out of a list event's content.
+    ///
+    /// Lists are encrypted with NIP-44 now and were with NIP-04 before; a
+    /// NIP-04 payload is the one with an `?iv=` in it.
+    static func privateItems(in content: String, keyPair: KeyPair) throws -> [UserList.ListItem] {
+        try privateTags(in: content, keyPair: keyPair).compactMap(UserList.ListItem.init(fromTag:))
+    }
+    
+    /// The tags in the private part of a list — its encrypted content — as
+    /// they are, including ones this library has no name for. An empty
+    /// content has none.
+    static func privateTags(in content: String, keyPair: KeyPair) throws -> [[String]] {
+        guard !content.isEmpty else { return [] }
+        
+        let json = content.contains("?iv=")
+            ? try keyPair.decrypt(message: content, from: keyPair.publicKey)
+            : try keyPair.decryptNIP44(payload: content, from: keyPair.publicKey)
+        
+        guard let tags = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String]] else {
+            throw NostrError.serializationError(type: "list items", reason: "Failed to parse decrypted content")
+        }
+        return tags
     }
     
     // MARK: - Private Methods
@@ -1048,35 +1270,20 @@ public actor ProfileManager {
             limit: 1
         )
         
-        let events = try await relayPool.subscribe(
-            filters: [filter],
-            timeout: 5.0
+        let events = try await relayPool.fetchEvents(
+            matching: [filter],
+            timeout: lookupTimeout
         )
         
-        guard let event = events.first,
+        // Relays can hold different versions of the list; the newest is the
+        // list.
+        guard let event = events.max(by: { $0.createdAt < $1.createdAt }),
               !event.content.isEmpty else {
             return list.items // Return public items only
         }
         
-        // Decrypt content
-        let sharedSecret = try keyPair.getSharedSecret(with: keyPair.publicKey)
-        let decrypted = try NostrCrypto.decryptMessage(event.content, with: sharedSecret)
-        
-        // Parse decrypted JSON
-        guard let data = decrypted.data(using: .utf8),
-              let tags = try? JSONSerialization.jsonObject(with: data) as? [[String]] else {
-            throw NostrError.serializationError(type: "list items", reason: "Failed to parse decrypted content")
-        }
-        
-        // Convert tags to ListItems
-        var items = list.items // Start with public items
-        for tag in tags {
-            if let item = UserList.ListItem(fromTag: tag) {
-                items.append(item)
-            }
-        }
-        
-        return items
+        // Public items first, then the ones only the owner can read.
+        return list.items + (try Self.privateItems(in: event.content, keyPair: keyPair))
     }
     
     private func parseUserList(
@@ -1106,7 +1313,7 @@ public actor ProfileManager {
             case "t":
                 items.append(.hashtag(tag[1]))
                 
-            case "r":
+            case "relay", "r":
                 items.append(.relay(tag[1]))
                 
             case "word":
@@ -1207,9 +1414,9 @@ extension ProfileManager {
         )
         
         // Subscribe to relays
-        let events = try await relayPool.subscribe(
-            filters: [filter],
-            timeout: 5.0
+        let events = try await relayPool.fetchEvents(
+            matching: [filter],
+            timeout: lookupTimeout
         )
         
         var awards: [BadgeAward] = []
@@ -1237,8 +1444,8 @@ extension ProfileManager {
                 limit: 100 // Get more and filter by d-tag
             )
             
-            let badgeEvents = try await relayPool.subscribe(
-                filters: [badgeFilter],
+            let badgeEvents = try await relayPool.fetchEvents(
+                matching: [badgeFilter],
                 timeout: 3.0
             )
             

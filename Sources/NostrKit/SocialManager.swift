@@ -408,8 +408,8 @@ public actor SocialManager {
         )
         
         // Subscribe to get zap receipts
-        let events = try await relayPool.subscribe(
-            filters: [filter],
+        let events = try await relayPool.fetchEvents(
+            matching: [filter],
             timeout: 5.0
         )
         
@@ -439,8 +439,19 @@ public actor SocialManager {
             pubkey: pubkey
         )
         
-        return receipts.reduce(0) { total, receipt in
-            total + receipt.zapRequest.amount
+        return Self.total(of: receipts.map(\.zapRequest.amount))
+    }
+
+    /// Adds up amounts read from zap receipts.
+    ///
+    /// The amounts are whatever the receipts' authors wrote. One that is not
+    /// above zero is not counted, and a total too large for an `Int64` stops
+    /// at the largest one instead of trapping.
+    static func total(of amounts: some Sequence<Int64>) -> Int64 {
+        amounts.reduce(0) { total, amount in
+            guard amount > 0 else { return total }
+            let (sum, overflowed) = total.addingReportingOverflow(amount)
+            return overflowed ? .max : sum
         }
     }
     
@@ -464,8 +475,8 @@ public actor SocialManager {
         )
         
         // Subscribe to get community
-        let events = try await relayPool.subscribe(
-            filters: [filter],
+        let events = try await relayPool.fetchEvents(
+            matching: [filter],
             timeout: 5.0
         )
         
@@ -650,8 +661,8 @@ public actor SocialManager {
         ))
         
         // Subscribe to get all notification events
-        let events = try await relayPool.subscribe(
-            filters: filters,
+        let events = try await relayPool.fetchEvents(
+            matching: filters,
             timeout: 5.0
         )
         
@@ -794,8 +805,8 @@ public actor SocialManager {
         )
         
         // Subscribe to get status
-        let events = try await relayPool.subscribe(
-            filters: [filter],
+        let events = try await relayPool.fetchEvents(
+            matching: [filter],
             timeout: 3.0
         )
         

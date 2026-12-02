@@ -631,4 +631,616 @@ struct NIP46BunkerSignerTests {
         #expect(reconnect?.result == "ack")
         await second.stop()
     }
+
+    @Test("a nostrconnect client's relays are kept with its session and listened on after a restart")
+    func nostrconnectRelaysSurviveRestart() async throws {
+        let signerKeyPair = try KeyPair.generate()
+        let store = InMemoryBunkerSessionStore()
+        let configuration = BunkerConfiguration(relays: ["wss://bus.test"])
+        let provider = KeyPairKeyProvider(keyPair: signerKeyPair)
+
+        let firstBus = NIP46RelayBus()
+        let first = BunkerSigner(configuration: configuration, signerKeys: provider, sessionStore: store, relayPool: firstBus)
+        try await first.start()
+
+        let uri = NIP46.NostrConnectURI(
+            clientPubkey: try KeyPair.generate().publicKey,
+            relays: ["wss://client-relay.test", "wss://client-relay-2.test", "wss://client-relay.test"],
+            secret: "s3cr3t"
+        )
+        let session = try await first.connect(toClient: uri.toString())
+        #expect(session.relays == ["wss://client-relay.test", "wss://client-relay-2.test"])
+        await first.stop()
+
+        // The client publishes its requests where its URI said it listens,
+        // and nowhere else. A signer that comes back up listening only on its
+        // own relays never hears from it again.
+        let secondBus = NIP46RelayBus()
+        let second = BunkerSigner(configuration: configuration, signerKeys: provider, sessionStore: store, relayPool: secondBus)
+        try await second.start()
+
+        #expect(await secondBus.relayURLs == ["wss://bus.test", "wss://client-relay.test", "wss://client-relay-2.test"])
+        #expect(await second.activeSessions().first?.relays == ["wss://client-relay.test", "wss://client-relay-2.test"])
+        await second.stop()
+    }
+
+    @Test("a session stored before sessions recorded their relays still loads")
+    func sessionDecodingWithoutRelays() throws {
+        let stored = Data("""
+        {
+            "clientPubkey": "83f3b2ae6aa368e8275397b9c26cf550101d63ebaab900d19dd4a4429f5ad8f5",
+            "grantedPermissions": ["sign_event:1"],
+            "requestedPermissions": [],
+            "connectedAt": 0,
+            "lastActivityAt": 0,
+            "preferredScheme": "nip44"
+        }
+        """.utf8)
+
+        let session = try JSONDecoder().decode(BunkerClientSession.self, from: stored)
+        #expect(session.relays.isEmpty)
+        #expect(session.grantedPermissions == ["sign_event:1"])
+
+        var withRelays = session
+        withRelays.relays = ["wss://client-relay.test"]
+        let roundTripped = try JSONDecoder().decode(BunkerClientSession.self, from: JSONEncoder().encode(withRelays))
+        #expect(roundTripped == withRelays)
+    }
+
+    // MARK: - Approvals across clients
+
+    @Test("two clients using the same request id get separate approvals, each deciding its own request")
+    func approvalsAreNotKeyedByTheClientsRequestID() async throws {
+        let harness = try await makeHarness()
+        try await connectClient(harness)
+        let other = try TestNIP46Client(bus: harness.bus, signerPubkey: harness.signerPubkey)
+        try await connect(other, to: harness)
+
+        let events = harness.signer.events
+        let recorder = StreamRecorder<BunkerSignerEvent>()
+        let recording = Task { await recorder.record(events) }
+        defer { recording.cancel() }
+
+        // Short ids from a counter are common, so this collision is not exotic.
+        let fromFirst = NIP46.Request(
+            id: "1",
+            method: .signEvent,
+            params: [try NIP46.UnsignedEvent(kind: 1, content: "from the first client", tags: []).toJSON()]
+        )
+        let fromSecond = NIP46.Request(
+            id: "1",
+            method: .signEvent,
+            params: [try NIP46.UnsignedEvent(kind: 0, content: "from the second client", tags: []).toJSON()]
+        )
+
+        async let firstResponse = harness.client.request(fromFirst)
+        #expect(await eventually { await recorder.elements.approvalRequests.count == 1 })
+        async let secondResponse = other.request(fromSecond)
+        #expect(await eventually { await recorder.elements.approvalRequests.count == 2 })
+
+        let approvals = await recorder.elements.approvalRequests
+        #expect(approvals.map(\.clientRequestID) == ["1", "1"])
+        #expect(Set(approvals.map(\.id)).count == 2)
+
+        let firstApproval = try #require(approvals.first { $0.clientPubkey == harness.client.keyPair.publicKey })
+        let secondApproval = try #require(approvals.first { $0.clientPubkey == other.keyPair.publicKey })
+        #expect(firstApproval.unsignedEvent?.content == "from the first client")
+        #expect(await harness.signer.pendingApprovalRequests().map(\.id) == [firstApproval.id, secondApproval.id])
+
+        // Approving the prompt the user was shown signs what that prompt showed…
+        try await harness.signer.approve(requestID: firstApproval.id)
+        let signedJSON = try #require(try await firstResponse?.result)
+        let signed = try JSONDecoder().decode(NostrEvent.self, from: Data(signedJSON.utf8))
+        #expect(signed.kind == 1)
+        #expect(signed.content == "from the first client")
+        #expect(await eventually {
+            await recorder.elements.contains { event in
+                if case .requestCompleted(firstApproval.id, harness.client.keyPair.publicKey, .signEvent) = event { true } else { false }
+            }
+        })
+
+        // …and leaves the other client's request waiting for its own decision.
+        #expect(await harness.signer.pendingApprovalRequests().map(\.id) == [secondApproval.id])
+        await harness.signer.deny(requestID: secondApproval.id)
+        #expect(try await secondResponse?.error == "user rejected the request")
+        #expect(await harness.signer.pendingApprovalRequests().isEmpty)
+    }
+
+    // MARK: - Event streams
+
+    @Test("events raised before anyone is listening reach the first consumer")
+    func eventsRaisedBeforeTheFirstConsumer() async throws {
+        let harness = try await makeHarness()
+        try await connectClient(harness)
+
+        let event = await firstBunkerEvent(from: harness.signer.events, timeout: 2) {
+            if case .clientConnected = $0 { true } else { false }
+        }
+        #expect(event != nil)
+    }
+
+    @Test("a consumer going away does not end the events for the next one")
+    func eventsOutliveACancelledConsumer() async throws {
+        let harness = try await makeHarness()
+        try await connectClient(harness)
+
+        // The first consumer reads for a while, then its task is cancelled —
+        // a screen torn down, say.
+        let firstConsumer = Task { [events = harness.signer.events] in
+            for await _ in events {}
+        }
+        firstConsumer.cancel()
+        await firstConsumer.value
+
+        // What happens afterwards still has to reach whoever reads next.
+        async let response = harness.client.request(
+            try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "after the first consumer", tags: []))
+        )
+        let event = await firstBunkerEvent(from: harness.signer.events) {
+            if case .approvalRequired = $0 { true } else { false }
+        }
+        guard case .approvalRequired(let approval) = try #require(event) else {
+            Issue.record("Expected approvalRequired")
+            return
+        }
+
+        try await harness.signer.approve(requestID: approval.id)
+        #expect(try await response?.result != nil)
+    }
+
+    @Test("every consumer receives every event")
+    func eventsReachEveryConsumer() async throws {
+        let harness = try await makeHarness()
+
+        let recorders = [StreamRecorder<BunkerSignerEvent>(), StreamRecorder<BunkerSignerEvent>()]
+        let recordings = recorders.map { recorder in
+            Task { [events = harness.signer.events] in await recorder.record(events) }
+        }
+        defer { recordings.forEach { $0.cancel() } }
+
+        try await connectClient(harness)
+
+        for recorder in recorders {
+            #expect(await eventually {
+                await recorder.elements.contains { if case .clientConnected = $0 { true } else { false } }
+            })
+        }
+    }
+
+    @Test("a prompt whose consumer went away can still be found and answered")
+    func pendingApprovalsCanBeRecovered() async throws {
+        let harness = try await makeHarness()
+        try await connectClient(harness)
+
+        async let response = harness.client.request(
+            try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "still waiting", tags: []))
+        )
+
+        // The prompt is delivered to a consumer that then stops reading.
+        let delivered = await firstBunkerEvent(from: harness.signer.events) {
+            if case .approvalRequired = $0 { true } else { false }
+        }
+        #expect(delivered != nil)
+
+        // A new consumer is not told again, but it can ask.
+        let pending = await harness.signer.pendingApprovalRequests()
+        let approval = try #require(pending.first)
+        #expect(pending.count == 1)
+        #expect(approval.unsignedEvent?.content == "still waiting")
+
+        try await harness.signer.approve(requestID: approval.id)
+        #expect(try await response?.result != nil)
+    }
+
+    // MARK: - Startup and slow relays
+
+    @Test("the signer answers on its connected relays while another is still being dialed")
+    func listensBeforeEveryRelayHasConnected() async throws {
+        let bus = NIP46RelayBus()
+        let signerKeyPair = try KeyPair.generate()
+        let signer = BunkerSigner(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"]),
+            signerKeys: KeyPairKeyProvider(keyPair: signerKeyPair),
+            relayPool: bus
+        )
+
+        // `connectAll()` returns only once every dial has resolved, and a
+        // relay that is down takes its whole timeout to do that.
+        await bus.holdConnections()
+        let starting = Task { try await signer.start() }
+
+        #expect(await eventually { await bus.subscriptionCount == 1 })
+        let client = try TestNIP46Client(bus: bus, signerPubkey: signerKeyPair.publicKey)
+        let pong = try await client.request(NIP46.pingRequest(), timeout: 2)
+        #expect(pong?.result == "pong")
+
+        await bus.releaseConnections()
+        try await starting.value
+        await signer.stop()
+    }
+
+    @Test("starting twice at once starts one listener")
+    func concurrentStartsShareOneListener() async throws {
+        let bus = NIP46RelayBus()
+        let signer = BunkerSigner(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"]),
+            signerKeys: KeyPairKeyProvider(keyPair: try KeyPair.generate()),
+            relayPool: bus
+        )
+
+        async let first: Void = signer.start()
+        async let second: Void = signer.start()
+        _ = try await (first, second)
+
+        #expect(await eventually { await bus.subscribeCallCount >= 1 })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await bus.subscribeCallCount == 1)
+        await signer.stop()
+    }
+
+    @Test("a response that is slow to publish does not hold up the next client")
+    func slowPublishDoesNotBlockOtherClients() async throws {
+        let harness = try await makeHarness()
+        let other = try TestNIP46Client(bus: harness.bus, signerPubkey: harness.signerPubkey)
+
+        // The relay sits on the answer to the first client's request…
+        await harness.bus.holdPublishes(taggedTo: harness.client.keyPair.publicKey)
+        try await harness.client.send(NIP46.pingRequest())
+        #expect(await eventually { await harness.bus.heldPublishCount == 1 })
+
+        // …and the second client is answered anyway.
+        let pong = try await other.request(NIP46.pingRequest(), timeout: 2)
+        #expect(pong?.result == "pong")
+
+        await harness.bus.releasePublishes()
+    }
+
+    // MARK: - Sessions: relays, logout, what clients say about themselves
+
+    @Test("switch_relays is answered with the signer's own relays, for clients with a session")
+    func switchRelays() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test", "wss://second.test"])
+        )
+
+        let stranger = try await harness.client.request(NIP46.switchRelaysRequest())
+        #expect(stranger?.error == "unauthorized")
+
+        try await connectClient(harness)
+        let response = try await harness.client.request(NIP46.switchRelaysRequest())
+        #expect(response?.error == nil)
+        #expect(NIP46.relays(fromSwitchRelaysResult: response?.result) == ["wss://bus.test", "wss://second.test"])
+    }
+
+    @Test("logout is acknowledged, ends the session, and withdraws what the client was waiting on")
+    func logout() async throws {
+        let harness = try await makeHarness()
+        try await connectClient(harness)
+
+        let events = harness.signer.events
+        let recorder = StreamRecorder<BunkerSignerEvent>()
+        let recording = Task { await recorder.record(events) }
+        defer { recording.cancel() }
+
+        // A request is still waiting for the user when the client logs out.
+        try await harness.client.send(
+            try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "never decided", tags: []))
+        )
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 1 })
+        let abandoned = try #require(await harness.signer.pendingApprovalRequests().first)
+
+        let response = try await harness.client.request(NIP46.logoutRequest())
+        #expect(response?.result == "ack")
+
+        #expect(await eventually { await harness.signer.activeSessions().isEmpty })
+        #expect(await harness.signer.pendingApprovalRequests().isEmpty)
+        #expect(await eventually {
+            await recorder.elements.contains { event in
+                if case .clientLoggedOut(let session) = event {
+                    session.clientPubkey == harness.client.keyPair.publicKey
+                } else {
+                    false
+                }
+            }
+        })
+        // The prompt it left behind can no longer be approved.
+        await #expect(throws: BunkerSignerError.unknownRequest(abandoned.id)) {
+            try await harness.signer.approve(requestID: abandoned.id)
+        }
+
+        // And the client is a stranger again.
+        let after = try await harness.client.request(NIP46.getPublicKeyRequest())
+        #expect(after?.error == "unauthorized")
+        let again = try await harness.client.request(NIP46.logoutRequest())
+        #expect(again?.error == "unauthorized")
+    }
+
+    @Test("revoking a session refuses the requests that client still had waiting")
+    func revokingWithdrawsPendingApprovals() async throws {
+        let harness = try await makeHarness()
+        try await connectClient(harness)
+
+        async let response = harness.client.request(
+            try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "revoked before decided", tags: []))
+        )
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 1 })
+
+        await harness.signer.revokeSession(clientPubkey: harness.client.keyPair.publicKey)
+
+        #expect(try await response?.error == "unauthorized")
+        #expect(await harness.signer.pendingApprovalRequests().isEmpty)
+    }
+
+    @Test("connect takes the client's description of itself as a label for the session")
+    func connectWithClientMetadata() async throws {
+        let harness = try await makeHarness()
+        let secret = try secret(fromBunkerURI: try await harness.signer.makeBunkerURI())
+
+        let response = try await harness.client.request(NIP46.connectRequest(
+            signerPubkey: harness.signerPubkey,
+            secret: secret,
+            metadata: NIP46.ClientMetadata(
+                name: "  My Client  ",
+                url: "https://client.example.com",
+                image: "https://client.example.com/icon.png"
+            )
+        ))
+        #expect(response?.result == "ack")
+
+        let session = try #require(await harness.signer.activeSessions().first)
+        #expect(session.name == "My Client")
+        #expect(session.url == "https://client.example.com")
+        #expect(session.image == "https://client.example.com/icon.png")
+        // A label, and nothing more.
+        #expect(session.grantedPermissions.isEmpty)
+        #expect(session.requestedPermissions.isEmpty)
+
+        // A reconnect that says nothing about the client keeps the label.
+        let reconnect = try await harness.client.request(NIP46.connectRequest(signerPubkey: harness.signerPubkey))
+        #expect(reconnect?.result == "ack")
+        #expect(await harness.signer.activeSessions().first?.name == "My Client")
+    }
+
+    @Test("client metadata that is not fit to show is left out", arguments: [
+        "not json",
+        #"["My Client"]"#,
+        #"{"name":""}"#,
+        #"{"name":42}"#
+    ])
+    func connectWithUnusableClientMetadata(metadata: String) async throws {
+        let harness = try await makeHarness()
+        let secret = try secret(fromBunkerURI: try await harness.signer.makeBunkerURI())
+
+        let response = try await harness.client.request(NIP46.Request(
+            method: .connect,
+            params: [harness.signerPubkey, secret, "", metadata]
+        ))
+        #expect(response?.result == "ack")
+        #expect(await harness.signer.activeSessions().first?.name == nil)
+    }
+
+    @Test("an absurdly long client name is not shown")
+    func connectWithOversizedClientName() async throws {
+        let harness = try await makeHarness()
+        let secret = try secret(fromBunkerURI: try await harness.signer.makeBunkerURI())
+
+        _ = try await harness.client.request(NIP46.connectRequest(
+            signerPubkey: harness.signerPubkey,
+            secret: secret,
+            metadata: NIP46.ClientMetadata(name: String(repeating: "A", count: 5_000), url: "https://client.example.com")
+        ))
+
+        let session = try #require(await harness.signer.activeSessions().first)
+        #expect(session.name == nil)
+        #expect(session.url == "https://client.example.com")
+    }
+
+    // MARK: - Limits
+
+    @Test("a client can only have so many requests waiting for the user at once")
+    func pendingApprovalsAreCappedPerClient() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"], maxPendingApprovalsPerClient: 2)
+        )
+        try await connectClient(harness)
+
+        for index in 1...2 {
+            try await harness.client.send(
+                try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "prompt \(index)", tags: []))
+            )
+        }
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 2 })
+
+        // The third is turned away at once instead of becoming a third prompt.
+        let third = try await harness.client.request(
+            try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "prompt 3", tags: []))
+        )
+        #expect(third?.error == "too many requests awaiting approval")
+        #expect(await harness.signer.pendingApprovalRequests().count == 2)
+
+        // Another client's requests are not held up by it.
+        let other = try TestNIP46Client(bus: harness.bus, signerPubkey: harness.signerPubkey)
+        try await connect(other, to: harness)
+        try await other.send(
+            try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "someone else", tags: []))
+        )
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 3 })
+    }
+
+    @Test("clients without a session are answered only up to a rate")
+    func unknownClientsAreAnsweredSparingly() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"], maxUnknownClientResponsesPerMinute: 2)
+        )
+        let stranger = try TestNIP46Client(bus: harness.bus, signerPubkey: harness.signerPubkey)
+
+        #expect(try await stranger.request(NIP46.pingRequest())?.result == "pong")
+        #expect(try await stranger.request(NIP46.getPublicKeyRequest())?.error == "unauthorized")
+        // The allowance is spent; from here on a stranger learns nothing.
+        #expect(try await stranger.request(NIP46.pingRequest(), timeout: 0.5) == nil)
+
+        // A client that connects is no longer a stranger.
+        try await connectClient(harness)
+        for _ in 1...5 {
+            #expect(try await harness.client.request(NIP46.pingRequest())?.result == "pong")
+        }
+    }
+
+    // MARK: - Clients that cannot be reached
+
+    @Test("connect(toClient:) fails, and leaves no session, when none of the client's relays can be reached")
+    func nostrconnectWithUnreachableRelays() async throws {
+        let harness = try await makeHarness()
+        await harness.bus.makeUnreachable("wss://client-only.test")
+
+        let uri = NIP46.NostrConnectURI(
+            clientPubkey: try KeyPair.generate().publicKey,
+            relays: ["wss://client-only.test"],
+            secret: "s3cr3t"
+        )
+
+        await #expect(throws: BunkerSignerError.clientUnreachable) {
+            try await harness.signer.connect(toClient: uri.toString())
+        }
+        #expect(await harness.signer.activeSessions().isEmpty)
+    }
+
+    @Test("connect(toClient:) fails, and leaves no session, when its answer cannot be delivered")
+    func nostrconnectWithUndeliverableAnswer() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"], responsePublishAttempts: 1)
+        )
+        await harness.bus.setPublishShouldFail(true)
+
+        let uri = NIP46.NostrConnectURI(
+            clientPubkey: try KeyPair.generate().publicKey,
+            relays: ["wss://bus.test"],
+            secret: "s3cr3t",
+            permissions: "sign_event:1"
+        )
+
+        await #expect(throws: BunkerSignerError.publishFailed) {
+            try await harness.signer.connect(toClient: uri.toString())
+        }
+        // No session for a client that never heard it was connected.
+        #expect(await harness.signer.activeSessions().isEmpty)
+    }
+
+    @Test("a failed re-pairing leaves the session the client already had")
+    func failedNostrconnectKeepsTheExistingSession() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"], responsePublishAttempts: 1)
+        )
+        let clientPubkey = try KeyPair.generate().publicKey
+        let first = NIP46.NostrConnectURI(clientPubkey: clientPubkey, relays: ["wss://bus.test"], secret: "one", permissions: "sign_event:1")
+        try await harness.signer.connect(toClient: first.toString())
+
+        await harness.bus.setPublishShouldFail(true)
+        let second = NIP46.NostrConnectURI(clientPubkey: clientPubkey, relays: ["wss://bus.test"], secret: "two", permissions: "nip44_encrypt")
+        await #expect(throws: BunkerSignerError.publishFailed) {
+            try await harness.signer.connect(toClient: second.toString())
+        }
+
+        let session = try #require(await harness.signer.activeSessions().first)
+        #expect(session.grantedPermissions == ["sign_event:1"])
+    }
+
+    @Test("a nostrconnect client's image is kept with its session")
+    func nostrconnectImage() async throws {
+        let harness = try await makeHarness()
+        let uri = NIP46.NostrConnectURI(
+            clientPubkey: try KeyPair.generate().publicKey,
+            relays: ["wss://bus.test"],
+            secret: "s3cr3t",
+            name: "Pictured",
+            image: "https://client.example.com/icon.png"
+        )
+
+        let session = try await harness.signer.connect(toClient: uri.toString())
+        #expect(session.name == "Pictured")
+        #expect(session.image == "https://client.example.com/icon.png")
+    }
+
+    // MARK: - Helpers
+
+    /// Connects `client` to the harness signer with a freshly issued secret.
+    private func connect(_ client: TestNIP46Client, to harness: Harness) async throws {
+        let secret = try secret(fromBunkerURI: try await harness.signer.makeBunkerURI())
+        let response = try await client.request(
+            NIP46.connectRequest(signerPubkey: harness.signerPubkey, secret: secret)
+        )
+        #expect(response?.result == "ack")
+    }
+}
+
+// MARK: - Event Broadcaster
+
+@Suite("Event broadcaster")
+struct EventBroadcasterTests {
+
+    @Test("what is sent with no consumer is kept for the next one, oldest dropped first")
+    func undeliveredEventsAreBounded() async {
+        let broadcaster = EventBroadcaster<Int>(undeliveredLimit: 3)
+        for value in 1...5 {
+            broadcaster.send(value)
+        }
+
+        let recorder = StreamRecorder<Int>()
+        let recording = Task { [stream = broadcaster.makeStream()] in await recorder.record(stream) }
+        defer { recording.cancel() }
+
+        broadcaster.send(6)
+        #expect(await eventually { await recorder.elements == [3, 4, 5, 6] })
+    }
+
+    @Test("what one consumer was given is not given again to the next")
+    func deliveredEventsAreNotReplayed() async {
+        let broadcaster = EventBroadcaster<Int>()
+
+        let first = StreamRecorder<Int>()
+        let firstRecording = Task { [stream = broadcaster.makeStream()] in await first.record(stream) }
+        broadcaster.send(1)
+        #expect(await eventually { await first.elements == [1] })
+        firstRecording.cancel()
+        await firstRecording.value
+
+        // Sent while nobody is listening, so kept.
+        broadcaster.send(2)
+
+        let second = StreamRecorder<Int>()
+        let secondRecording = Task { [stream = broadcaster.makeStream()] in await second.record(stream) }
+        defer { secondRecording.cancel() }
+        broadcaster.send(3)
+        #expect(await eventually { await second.elements == [2, 3] })
+    }
+
+    @Test("finishing ends every stream, including one made afterwards")
+    func finishing() async {
+        let broadcaster = EventBroadcaster<Int>()
+
+        let recorder = StreamRecorder<Int>()
+        let recording = Task { [stream = broadcaster.makeStream()] in await recorder.record(stream) }
+        defer { recording.cancel() }
+
+        broadcaster.send(1)
+        broadcaster.finish()
+        #expect(await eventually { await recorder.isFinished })
+        #expect(await recorder.elements == [1])
+
+        broadcaster.send(2)
+        var late: [Int] = []
+        for await value in broadcaster.makeStream() {
+            late.append(value)
+        }
+        #expect(late.isEmpty)
+    }
+}
+
+private extension Sequence where Element == BunkerSignerEvent {
+    /// The approval prompts among these events, in order.
+    var approvalRequests: [BunkerApprovalRequest] {
+        compactMap { event in
+            if case .approvalRequired(let request) = event { request } else { nil }
+        }
+    }
 }

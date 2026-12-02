@@ -95,6 +95,8 @@ public actor RelayDiscovery {
     ///   - pubkey: The user's public key
     ///   - relayPool: The relay pool to query
     /// - Returns: Array of discovered relays
+    /// - Throws: `NostrError.notFound` if none of the pool's relays has a
+    ///   relay list for the user
     public func discoverRelaysForUser(
         pubkey: PublicKey,
         using relayPool: RelayPool
@@ -104,155 +106,52 @@ public actor RelayDiscovery {
             return relaysFromMetadata(cached, source: .nip65, recommendedBy: [pubkey])
         }
         
-        // Create filter for relay list metadata (kind 10002)
-        let filter = Filter(
-            authors: [pubkey],
-            kinds: [EventKind.relayList.rawValue],
-            limit: 1
+        // Relay list metadata (kind 10002)
+        let events = try await relayPool.fetchEvents(
+            matching: [Filter(authors: [pubkey], kinds: [EventKind.relayList.rawValue], limit: 1)],
+            timeout: Self.fetchTimeout
         )
         
-        // Subscribe and wait for the relay list
-        let subscription = try await relayPool.subscribe(filters: [filter])
-        
-        var discoveredRelays: [DiscoveredRelay] = []
-        var foundRelayList = false
-        
-        for await event in await subscription.events {
-            if event.kind == EventKind.relayList.rawValue {
-                // Parse relay list from event tags (NIP-65)
-                var relays: [RelayPreference] = []
-                
-                for tag in event.tags {
-                    if tag.count >= 2 && tag[0] == "r" {
-                        let url = tag[1]
-                        let usage: RelayUsage
-                        
-                        if tag.count > 2 {
-                            switch tag[2].lowercased() {
-                            case "read":
-                                usage = .read
-                            case "write":
-                                usage = .write
-                            default:
-                                usage = .readWrite
-                            }
-                        } else {
-                            usage = .readWrite
-                        }
-                        
-                        relays.append(RelayPreference(url: url, usage: usage))
-                    }
-                }
-                
-                let relayList = RelayListMetadata(relays: relays)
-                userRelayLists[pubkey] = relayList
-                discoveredRelays = relaysFromMetadata(relayList, source: .nip65, recommendedBy: [pubkey])
-                foundRelayList = true
-                break
-            }
-        }
-        
-        await relayPool.closeSubscription(id: subscription.id)
-        
-        if !foundRelayList {
+        guard let relayList = Self.currentRelayLists(in: events)[pubkey] else {
             throw NostrError.notFound(resource: "Relay list for user \(pubkey)")
         }
         
-        return discoveredRelays
+        userRelayLists[pubkey] = relayList
+        return relaysFromMetadata(relayList, source: .nip65, recommendedBy: [pubkey])
     }
     
     /// Discovers relays from multiple users' relay lists
     /// - Parameters:
     ///   - pubkeys: Array of user public keys
     ///   - relayPool: The relay pool to query
-    /// - Returns: Array of discovered relays with aggregated recommendations
+    /// - Returns: Array of discovered relays with aggregated recommendations,
+    ///   the most recommended first. Empty if none of the users has
+    ///   published a relay list.
     public func discoverRelaysFromUsers(
         pubkeys: [PublicKey],
         using relayPool: RelayPool
     ) async throws -> [DiscoveredRelay] {
-        var allDiscoveredRelays: [String: DiscoveredRelay] = [:]
-        var relayRecommendations: [String: Set<String>] = [:] // relay URL -> recommending pubkeys
+        guard !pubkeys.isEmpty else { return [] }
         
-        // Fetch relay lists for all users
-        let filter = Filter(
-            authors: pubkeys,
-            kinds: [EventKind.relayList.rawValue]
-        )
+        // Relays cap how many authors one filter may name, so a long list
+        // of users is asked about in several filters.
+        let filters = stride(from: 0, to: pubkeys.count, by: Self.authorsPerFilter).map { start in
+            Filter(
+                authors: Array(pubkeys[start..<min(start + Self.authorsPerFilter, pubkeys.count)]),
+                kinds: [EventKind.relayList.rawValue]
+            )
+        }
+        let events = try await relayPool.fetchEvents(matching: filters, timeout: Self.fetchTimeout)
         
-        let subscription = try await relayPool.subscribe(filters: [filter])
-        
-        for await event in await subscription.events {
-            guard event.kind == EventKind.relayList.rawValue else { continue }
-            
-            // Parse relay list from event tags (NIP-65)
-            var relays: [RelayPreference] = []
-            
-            for tag in event.tags {
-                if tag.count >= 2 && tag[0] == "r" {
-                    let url = tag[1]
-                    let usage: RelayUsage
-                    
-                    if tag.count > 2 {
-                        switch tag[2].lowercased() {
-                        case "read":
-                            usage = .read
-                        case "write":
-                            usage = .write
-                        default:
-                            usage = .readWrite
-                        }
-                    } else {
-                        usage = .readWrite
-                    }
-                    
-                    relays.append(RelayPreference(url: url, usage: usage))
-                }
-            }
-            
-            let relayList = RelayListMetadata(relays: relays)
-            userRelayLists[event.pubkey] = relayList
-            
-            // Process each relay in the list
-            for relay in relayList.relays {
-                if relayRecommendations[relay.url] == nil {
-                    relayRecommendations[relay.url] = []
-                }
-                relayRecommendations[relay.url]?.insert(event.pubkey)
-                
-                // Create or update discovered relay
-                if allDiscoveredRelays[relay.url] == nil {
-                    allDiscoveredRelays[relay.url] = DiscoveredRelay(
-                        url: relay.url,
-                        source: .nip65,
-                        metadata: RelayPool.RelayMetadata(
-                            read: relay.usage == .read || relay.usage == .readWrite,
-                            write: relay.usage == .write || relay.usage == .readWrite,
-                            isPrimary: false
-                        ),
-                        discoveredAt: Date(),
-                        recommendedBy: Array(relayRecommendations[relay.url] ?? [])
-                    )
-                } else if let existing = allDiscoveredRelays[relay.url] {
-                    // Update recommendations
-                    allDiscoveredRelays[relay.url] = DiscoveredRelay(
-                        url: existing.url,
-                        source: existing.source,
-                        metadata: existing.metadata,
-                        discoveredAt: existing.discoveredAt,
-                        recommendedBy: Array(relayRecommendations[relay.url] ?? [])
-                    )
-                }
-            }
+        // Only the users that were asked about get a say: a relay is free to
+        // send lists nobody requested.
+        let requested = Set(pubkeys)
+        let relayLists = Self.currentRelayLists(in: events).filter { requested.contains($0.key) }
+        for (pubkey, relayList) in relayLists {
+            userRelayLists[pubkey] = relayList
         }
         
-        await relayPool.closeSubscription(id: subscription.id)
-        
-        // Sort by number of recommendations
-        let sortedRelays = allDiscoveredRelays.values.sorted { relay1, relay2 in
-            (relay1.recommendedBy?.count ?? 0) > (relay2.recommendedBy?.count ?? 0)
-        }
-        
-        return sortedRelays
+        return Self.recommendations(from: relayLists)
     }
     
     /// Discovers relays from your follows' relay lists
@@ -260,33 +159,24 @@ public actor RelayDiscovery {
     ///   - userPubkey: Your public key
     ///   - relayPool: The relay pool to query
     /// - Returns: Array of discovered relays recommended by your follows
+    /// - Throws: `NostrError.notFound` if none of the pool's relays has a
+    ///   follow list for the user, or the list is empty
     public func discoverRelaysFromFollows(
         userPubkey: PublicKey,
         using relayPool: RelayPool
     ) async throws -> [DiscoveredRelay] {
         // First, get the user's follow list
-        let followFilter = Filter(
-            authors: [userPubkey],
-            kinds: [EventKind.followList.rawValue],
-            limit: 1
+        let events = try await relayPool.fetchEvents(
+            matching: [Filter(authors: [userPubkey], kinds: [EventKind.followList.rawValue], limit: 1)],
+            timeout: Self.fetchTimeout
         )
         
-        let followSubscription = try await relayPool.subscribe(filters: [followFilter])
-        
-        var followPubkeys: [PublicKey] = []
-        
-        for await event in await followSubscription.events {
-            if event.kind == EventKind.followList.rawValue {
-                guard let followList = NostrFollowList.from(event: event) else {
-                    relayLogger.warning("Failed to parse follow list")
-                    continue
-                }
-                followPubkeys = followList.follows.map { $0.pubkey }
-                break
-            }
-        }
-        
-        await relayPool.closeSubscription(id: followSubscription.id)
+        // Relays can hold different versions of it; the newest is the list.
+        let followList = events
+            .filter { $0.kind == EventKind.followList.rawValue && $0.pubkey == userPubkey }
+            .max { $0.createdAt < $1.createdAt }
+            .flatMap(NostrFollowList.from(event:))
+        let followPubkeys = followList?.follows.map(\.pubkey) ?? []
         
         guard !followPubkeys.isEmpty else {
             throw NostrError.notFound(resource: "Follow list for user \(userPubkey)")
@@ -307,6 +197,78 @@ public actor RelayDiscovery {
     /// - Returns: The cached relay list metadata if available
     public func getCachedRelayList(for pubkey: PublicKey) -> RelayListMetadata? {
         userRelayLists[pubkey]
+    }
+    
+    // MARK: - Reading Relay Lists
+    
+    /// How long relays are given to answer a lookup, in seconds. A lookup
+    /// returns sooner, as soon as every relay has answered.
+    private static let fetchTimeout: TimeInterval = 5
+    
+    /// The most authors asked about in one filter.
+    private static let authorsPerFilter = 250
+    
+    /// The relay list each author in `events` currently has.
+    ///
+    /// A relay list replaces the one before it, but relays do not all learn
+    /// of the replacement, so several versions can come back. The newest is
+    /// the one that counts.
+    static func currentRelayLists(in events: [NostrEvent]) -> [PublicKey: RelayListMetadata] {
+        let newest = Dictionary(
+            events
+                .filter { $0.kind == EventKind.relayList.rawValue }
+                .map { ($0.pubkey, $0) },
+            uniquingKeysWith: { $0.createdAt >= $1.createdAt ? $0 : $1 }
+        )
+        return newest.compactMapValues { $0.parseRelayListMetadata() }
+    }
+    
+    /// The relays in `relayLists`, each with the users who list it, the most
+    /// listed first.
+    ///
+    /// A relay counts as readable, or writable, if any of those users reads
+    /// from it, or writes to it.
+    static func recommendations(from relayLists: [PublicKey: RelayListMetadata]) -> [DiscoveredRelay] {
+        struct Recommendation {
+            var recommenders: Set<PublicKey> = []
+            var read = false
+            var write = false
+            
+            mutating func add(_ relay: RelayPreference, listedBy pubkey: PublicKey) {
+                recommenders.insert(pubkey)
+                read = read || relay.usage != .write
+                write = write || relay.usage != .read
+            }
+        }
+        
+        var recommendations: [String: Recommendation] = [:]
+        for (pubkey, relayList) in relayLists {
+            for relay in relayList.relays {
+                recommendations[relay.url, default: Recommendation()].add(relay, listedBy: pubkey)
+            }
+        }
+        
+        let discoveredAt = Date()
+        return recommendations
+            .map { url, recommendation in
+                DiscoveredRelay(
+                    url: url,
+                    source: .nip65,
+                    metadata: RelayPool.RelayMetadata(
+                        read: recommendation.read,
+                        write: recommendation.write,
+                        isPrimary: false
+                    ),
+                    discoveredAt: discoveredAt,
+                    recommendedBy: recommendation.recommenders.sorted()
+                )
+            }
+            // By number of recommendations, and by address between equals so
+            // that the order does not change from one call to the next.
+            .sorted { first, second in
+                let (firstCount, secondCount) = (first.recommendedBy?.count ?? 0, second.recommendedBy?.count ?? 0)
+                return firstCount == secondCount ? first.url < second.url : firstCount > secondCount
+            }
     }
     
     // MARK: - Private Methods
@@ -381,10 +343,8 @@ extension RelayPool {
             _ = try await addDiscoveredRelays(discovery.bootstrapRelays, limit: 3)
             
             if connectImmediately {
+                // Returns once every dial has succeeded or failed.
                 await connectAll()
-                
-                // Wait a moment for connections to establish
-                try? await Task.sleep(nanoseconds: 1_000_000_000) // 1 second
             }
         }
         
