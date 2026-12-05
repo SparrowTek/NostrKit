@@ -377,6 +377,25 @@ public struct BunkerConfiguration: Sendable {
     /// silence.
     public var maxUnknownClientResponsesPerMinute: Int
 
+    /// Seconds an answer is kept so that it can be given again.
+    ///
+    /// A response is one ephemeral event: if the client is not listening when
+    /// it passes through the relay, it is gone. A client that hears nothing
+    /// sends its request again, under the same request id, and within this
+    /// time gets the answer it was given the first time — the same signed
+    /// event, not a second signature. Zero turns this off: a repeated id is
+    /// then ignored.
+    public var answerRetention: TimeInterval
+
+    /// Seconds the signer goes on re-sending its `connect` response to a
+    /// client it connected to from a `nostrconnect://` URI, until that
+    /// client is heard from.
+    ///
+    /// The client makes no request in that flow that could be repeated: all
+    /// it does is wait for this one response, and a client app that was in
+    /// the background when it went out has missed it. Zero sends it once.
+    public var connectAcknowledgementRepeat: TimeInterval
+
     public init(
         relays: [String],
         approvalTimeout: TimeInterval = 60,
@@ -388,7 +407,9 @@ public struct BunkerConfiguration: Sendable {
         connectPolicy: ConnectPolicy = .secretOrKnownClient,
         responsePublishAttempts: Int = 3,
         maxPendingApprovalsPerClient: Int = 10,
-        maxUnknownClientResponsesPerMinute: Int = 30
+        maxUnknownClientResponsesPerMinute: Int = 30,
+        answerRetention: TimeInterval = 600,
+        connectAcknowledgementRepeat: TimeInterval = 120
     ) {
         self.relays = relays
         self.approvalTimeout = approvalTimeout
@@ -401,6 +422,8 @@ public struct BunkerConfiguration: Sendable {
         self.responsePublishAttempts = responsePublishAttempts
         self.maxPendingApprovalsPerClient = maxPendingApprovalsPerClient
         self.maxUnknownClientResponsesPerMinute = maxUnknownClientResponsesPerMinute
+        self.answerRetention = answerRetention
+        self.connectAcknowledgementRepeat = connectAcknowledgementRepeat
     }
 }
 

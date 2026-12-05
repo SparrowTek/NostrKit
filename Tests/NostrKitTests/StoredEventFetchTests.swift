@@ -123,6 +123,84 @@ struct StoredEventFetchTests {
         await pool.disconnectAll()
     }
 
+    @Test("a patient fetch waits only so long for the other relays once one has answered")
+    func fetchWithPatienceDoesNotWaitForAStraggler() async throws {
+        let prompt = try LoopbackRelayServer()
+        let silent = try LoopbackRelayServer()
+        let promptURL = try await prompt.start()
+        let silentURL = try await silent.start()
+        defer {
+            prompt.stop()
+            silent.stop()
+        }
+        let stored = try notes(["from the relay that answers"])
+        prompt.store(stored)
+        // The other relay takes the request and never says it is done.
+        silent.answerRequests { _, _ in [] }
+        let pool = try await makePool(connectedTo: [promptURL, silentURL])
+
+        let clock = ContinuousClock()
+        var fetched: [NostrEvent] = []
+        let elapsed = try await clock.measure {
+            fetched = try await pool.fetchEvents(matching: [Filter(kinds: [1])], timeout: 30, patience: 0.4)
+        }
+
+        #expect(fetched.map(\.content) == ["from the relay that answers"])
+        #expect(elapsed >= .milliseconds(350))
+        #expect(elapsed < .seconds(5))
+        // Both relays were told the subscription is over.
+        #expect(await eventually { prompt.closedSubscriptionIDs.count == 1 && silent.closedSubscriptionIDs.count == 1 })
+
+        await pool.disconnectAll()
+    }
+
+    @Test("a patient fetch returns at once when every relay has answered")
+    func fetchWithPatienceReturnsWhenAllAnswered() async throws {
+        let first = try LoopbackRelayServer()
+        let second = try LoopbackRelayServer()
+        let firstURL = try await first.start()
+        let secondURL = try await second.start()
+        defer {
+            first.stop()
+            second.stop()
+        }
+        first.store(try notes(["one"]))
+        second.store(try notes(["two"]))
+        let pool = try await makePool(connectedTo: [firstURL, secondURL])
+
+        let clock = ContinuousClock()
+        var fetched: [NostrEvent] = []
+        let elapsed = try await clock.measure {
+            fetched = try await pool.fetchEvents(matching: [Filter(kinds: [1])], timeout: 30, patience: 20)
+        }
+
+        #expect(Set(fetched.map(\.content)) == ["one", "two"])
+        #expect(elapsed < .seconds(5))
+
+        await pool.disconnectAll()
+    }
+
+    @Test("a patient fetch whose relays all stay silent ends at its timeout")
+    func fetchWithPatienceStillTimesOut() async throws {
+        let silent = try LoopbackRelayServer()
+        let url = try await silent.start()
+        defer { silent.stop() }
+        silent.answerRequests { _, _ in [] }
+        let pool = try await makePool(connectedTo: [url])
+
+        let clock = ContinuousClock()
+        var fetched: [NostrEvent] = []
+        let elapsed = try await clock.measure {
+            fetched = try await pool.fetchEvents(matching: [Filter(kinds: [1])], timeout: 0.5, patience: 0.1)
+        }
+
+        #expect(fetched.isEmpty)
+        #expect(elapsed >= .milliseconds(450))
+        #expect(elapsed < .seconds(5))
+
+        await pool.disconnectAll()
+    }
+
     @Test("a fetch does not wait for a relay that refuses the subscription")
     func fetchStopsWaitingForARelayThatRefuses() async throws {
         let server = try LoopbackRelayServer()

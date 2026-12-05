@@ -110,6 +110,21 @@ public actor BunkerSigner {
     /// session. See ``BunkerConfiguration/maxUnknownClientResponsesPerMinute``.
     private var unknownClientResponses: TokenBucket
 
+    /// The answers given lately, to give again to a client that asks again.
+    /// See ``BunkerConfiguration/answerRetention``.
+    private var recentAnswers = RecentAnswers(capacity: 256)
+
+    /// Re-sends of a `connect` response that has not been heard, by client.
+    /// See ``BunkerConfiguration/connectAcknowledgementRepeat``.
+    private var connectAcknowledgementTasks: [String: Task<Void, Never>] = [:]
+
+    /// The pause between two sends of the same `connect` response.
+    private static let connectAcknowledgementInterval: Duration = .seconds(3)
+
+    /// The least time between two sends of the same answer, however often
+    /// the client asks.
+    private static let minimumAnswerRepeatInterval: TimeInterval = 2
+
     private let eventBroadcaster = EventBroadcaster<BunkerSignerEvent>()
 
     /// Signer events for the host app: approval prompts, connections, and
@@ -180,6 +195,9 @@ public actor BunkerSigner {
         // read it (`isolated deinit` would need a macOS 15.4 floor).
         consumeTask?.cancel()
         for task in approvalTimeoutTasks.values {
+            task.cancel()
+        }
+        for task in connectAcknowledgementTasks.values {
             task.cancel()
         }
         eventBroadcaster.finish()
@@ -266,6 +284,11 @@ public actor BunkerSigner {
         }
         approvalTimeoutTasks.removeAll()
 
+        for task in connectAcknowledgementTasks.values {
+            task.cancel()
+        }
+        connectAcknowledgementTasks.removeAll()
+
         // Answer before tearing the relays down.
         let pending = pendingApprovals
         pendingApprovals.removeAll()
@@ -288,6 +311,10 @@ public actor BunkerSigner {
         }
 
         await pool.disconnectAll()
+
+        // Results of signing and decrypting are not kept past the run they
+        // were made in.
+        recentAnswers.removeAll()
         nip46Logger.info("Bunker signer stopped")
     }
 
@@ -383,16 +410,18 @@ public actor BunkerSigner {
         // Spec: the signer sends a `connect` *response* whose result is the
         // URI secret; the client validates the echo. There is no request, so
         // the response id is fresh.
-        let delivered = await sendResponse(
-            .success(id: UUID().uuidString, result: uri.secret),
-            to: uri.clientPubkey,
-            scheme: .nip44
-        )
+        let acknowledgement = NIP46.Response.success(id: UUID().uuidString, result: uri.secret)
+        let delivered = await sendResponse(acknowledgement, to: uri.clientPubkey, scheme: .nip44)
         guard delivered else {
             sessions[uri.clientPubkey] = previous
             await persistSessions()
             throw BunkerSignerError.publishFailed
         }
+
+        // A relay took it. Whether the client was listening is another
+        // matter, and it cannot ask: the response goes out again until the
+        // client makes itself heard.
+        repeatConnectAcknowledgement(acknowledgement, to: uri.clientPubkey)
 
         emit(.clientConnected(session))
         return session
@@ -464,7 +493,15 @@ public actor BunkerSigner {
     public func revokeSession(clientPubkey: String) async {
         guard sessions.removeValue(forKey: clientPubkey) != nil else { return }
         await persistSessions()
+        forgetAnswers(givenTo: clientPubkey)
         cancelPendingApprovals(ofClient: clientPubkey, answering: "unauthorized")
+    }
+
+    /// Drops what is kept for a client whose session is over: the answers it
+    /// could have had again, and a `connect` response still being re-sent.
+    private func forgetAnswers(givenTo clientPubkey: String) {
+        recentAnswers.removeAll(givenTo: clientPubkey)
+        connectAcknowledgementTasks.removeValue(forKey: clientPubkey)?.cancel()
     }
 
     /// Withdraws every request of `clientPubkey` that is waiting for the
@@ -597,9 +634,21 @@ public actor BunkerSigner {
             return
         }
 
+        // The client is talking: whatever it was sent has arrived.
+        connectAcknowledgementTasks.removeValue(forKey: clientPubkey)?.cancel()
+
         // 7. Request-id replay protection (bounded window), scoped to the
         //    client: independent clients may legitimately reuse short ids.
-        guard processedRequestIDs.insert("\(clientPubkey):\(request.id)") else { return }
+        //    A request is never carried out twice. One that was already
+        //    answered is answered again with what was said the first time —
+        //    a client repeats a request when it did not hear the answer.
+        //    One still waiting for the user's decision gets nothing here:
+        //    the decision will answer it.
+        let requestKey = RecentAnswers.key(client: clientPubkey, requestID: request.id)
+        guard processedRequestIDs.insert(requestKey) else {
+            repeatAnswer(to: requestKey, of: clientPubkey)
+            return
+        }
 
         touchSession(clientPubkey, scheme: scheme)
 
@@ -758,6 +807,7 @@ public actor BunkerSigner {
 
         sessions[clientPubkey] = nil
         await persistSessions()
+        forgetAnswers(givenTo: clientPubkey)
         cancelPendingApprovals(ofClient: clientPubkey, answering: nil)
         emit(.clientLoggedOut(session))
     }
@@ -929,7 +979,18 @@ public actor BunkerSigner {
     /// - Returns: Whether a relay took it. When none did, the failure has
     ///   already been reported through ``events``.
     @discardableResult
-    private func sendResponse(_ response: NIP46.Response, to clientPubkey: String, scheme: NIP46EncryptionScheme) async -> Bool {
+    private func sendResponse(
+        _ response: NIP46.Response,
+        to clientPubkey: String,
+        scheme: NIP46EncryptionScheme,
+        reportingFailure: Bool = true
+    ) async -> Bool {
+        // Kept whether or not this send gets through: the send that fails is
+        // the one the client will ask about.
+        if configuration.answerRetention > 0 {
+            recentAnswers.record(response, scheme: scheme, for: clientPubkey)
+        }
+
         do {
             let data = try JSONEncoder().encode(response)
             guard let json = String(data: data, encoding: .utf8) else {
@@ -957,9 +1018,44 @@ public actor BunkerSigner {
             try await publishWithRetry(event)
             return true
         } catch {
+            guard reportingFailure else { return false }
             nip46Logger.error("Failed to send NIP-46 response", error: error)
             emit(.responsePublishFailed(requestID: response.id, clientPubkey: clientPubkey))
             return false
+        }
+    }
+
+    /// Gives a client the answer it was already given, if that answer is
+    /// still kept and was not sent a moment ago.
+    private func repeatAnswer(to requestKey: String, of clientPubkey: String) {
+        guard let answer = recentAnswers.answerToRepeat(
+            for: requestKey,
+            retention: configuration.answerRetention,
+            minimumInterval: Self.minimumAnswerRepeatInterval
+        ) else { return }
+
+        nip46Logger.debug("Repeating an answer to \(clientPubkey.prefix(8))")
+        respond(answer.response, to: clientPubkey, scheme: answer.scheme)
+    }
+
+    /// Goes on sending a `connect` response until the client is heard from
+    /// or ``BunkerConfiguration/connectAcknowledgementRepeat`` has passed.
+    ///
+    /// Each send is a new event around the same response. A client that
+    /// received an earlier one recognises the id and ignores the rest.
+    private func repeatConnectAcknowledgement(_ acknowledgement: NIP46.Response, to clientPubkey: String) {
+        connectAcknowledgementTasks.removeValue(forKey: clientPubkey)?.cancel()
+
+        let duration = configuration.connectAcknowledgementRepeat
+        guard duration > 0 else { return }
+
+        connectAcknowledgementTasks[clientPubkey] = Task { [weak self] in
+            let deadline = ContinuousClock.now + .seconds(duration)
+            while ContinuousClock.now < deadline {
+                try? await Task.sleep(for: Self.connectAcknowledgementInterval)
+                guard !Task.isCancelled, let self, await self.running else { return }
+                await self.sendResponse(acknowledgement, to: clientPubkey, scheme: .nip44, reportingFailure: false)
+            }
         }
     }
 
@@ -1086,5 +1182,89 @@ private extension Sequence where Element: Hashable {
     func uniqued() -> [Element] {
         var seen = Set<Element>()
         return filter { seen.insert($0).inserted }
+    }
+}
+
+// MARK: - Recent Answers
+
+/// The responses a signer sent lately, kept so that a client that did not
+/// hear one can be given it again.
+///
+/// Bounded in number and in time: what is in here are results of signing and
+/// decrypting, and none of it should outlive its use.
+private struct RecentAnswers {
+    struct Answer {
+        let response: NIP46.Response
+        let scheme: NIP46EncryptionScheme
+        /// When the answer was first given.
+        let answeredAt: Date
+        /// When it was last sent.
+        var lastSentAt: Date
+    }
+
+    private let capacity: Int
+    private var answers: [String: Answer] = [:]
+    /// Keys in the order they were first recorded, oldest first.
+    private var order: [String] = []
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    /// A request id means something only together with the client that
+    /// chose it.
+    static func key(client clientPubkey: String, requestID: String) -> String {
+        "\(clientPubkey):\(requestID)"
+    }
+
+    /// Notes that `response` is being sent to `clientPubkey` now.
+    mutating func record(_ response: NIP46.Response, scheme: NIP46EncryptionScheme, for clientPubkey: String, now: Date = Date()) {
+        let key = Self.key(client: clientPubkey, requestID: response.id)
+        if let known = answers[key] {
+            answers[key] = Answer(response: response, scheme: scheme, answeredAt: known.answeredAt, lastSentAt: now)
+            return
+        }
+
+        answers[key] = Answer(response: response, scheme: scheme, answeredAt: now, lastSentAt: now)
+        order.append(key)
+        while order.count > capacity {
+            answers[order.removeFirst()] = nil
+        }
+    }
+
+    /// The answer to send again for `key`, if there is one, it is not older
+    /// than `retention`, and it was not sent within the last
+    /// `minimumInterval` seconds.
+    mutating func answerToRepeat(for key: String, retention: TimeInterval, minimumInterval: TimeInterval, now: Date = Date()) -> Answer? {
+        guard let answer = answers[key] else { return nil }
+        guard now.timeIntervalSince(answer.answeredAt) <= retention else {
+            remove(key)
+            return nil
+        }
+        guard now.timeIntervalSince(answer.lastSentAt) >= minimumInterval else { return nil }
+        
+        // Counted as sent from this moment: the send itself happens a little
+        // later, and a second repeat arriving in between is not another
+        // reason to send.
+        answers[key]?.lastSentAt = now
+        return answer
+    }
+
+    mutating func removeAll(givenTo clientPubkey: String) {
+        let prefix = clientPubkey + ":"
+        for key in order where key.hasPrefix(prefix) {
+            answers[key] = nil
+        }
+        order.removeAll { $0.hasPrefix(prefix) }
+    }
+
+    mutating func removeAll() {
+        answers.removeAll()
+        order.removeAll()
+    }
+
+    private mutating func remove(_ key: String) {
+        answers[key] = nil
+        order.removeAll { $0 == key }
     }
 }

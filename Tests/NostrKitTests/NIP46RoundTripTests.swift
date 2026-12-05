@@ -298,6 +298,45 @@ struct NIP46RoundTripTests {
         #expect(try await harness.manager.ping())
     }
 
+    @Test("a reconnect the app made itself is not followed by the one that was scheduled when the connection dropped")
+    func scheduledReconnectStandsDownAfterAnExplicitOne() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+
+        // The drop schedules an automatic attempt, about a second out.
+        await harness.bus.disconnectAll()
+        #expect(await eventually {
+            await MainActor.run { harness.manager.connectionState != .connected }
+        })
+
+        // The app gets there first.
+        await harness.bus.connectAll()
+        #expect(await eventually { await harness.bus.subscriptionCount >= 1 })
+        try await harness.manager.reconnect()
+        #expect(harness.manager.connectionState == .connected)
+
+        // Everything the reconnect sets off — its ping, and the question about
+        // relays that follows it — has gone out before counting starts.
+        var publishedBefore = await harness.bus.published.count
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(50))
+            let now = await harness.bus.published.count
+            if now == publishedBefore { break }
+            publishedBefore = now
+        }
+
+        // Well past the moment the scheduled attempt was due: the connection
+        // has stayed up the whole time, and nothing more was asked of the signer.
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(harness.manager.connectionState == .connected)
+        }
+        #expect(await harness.bus.published.count == publishedBefore)
+
+        // And a request made in that window is answered.
+        #expect(try await harness.manager.ping())
+    }
+
     // MARK: - Responses and when they arrive
 
     @Test("a response that arrives before the request's publish has returned is still delivered")

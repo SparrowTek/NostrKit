@@ -1195,6 +1195,8 @@ public actor PoolSubscription {
 
     /// Callers suspended in ``waitForStoredEvents(timeout:)``.
     private var storedEventsWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    /// Callers waiting for the first relay to have sent its stored events.
+    private var firstAnswerWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var isClosed = false
 
     /// Stream of deduplicated events from all relays
@@ -1249,12 +1251,81 @@ public actor PoolSubscription {
         }
     }
 
+    /// Waits for the stored events, without letting one slow relay hold up
+    /// the rest.
+    ///
+    /// Returns when every relay the subscription is open on has sent what it
+    /// had stored — or, once the first of them has, when `patience` more
+    /// seconds have passed. `timeout` bounds the whole wait, as it does in
+    /// ``waitForStoredEvents(timeout:)``.
+    ///
+    /// For reads a person is waiting on: most relays answer within a few
+    /// hundred milliseconds, and the one that takes five seconds, or never
+    /// answers, should not decide how long a screen stays empty. What a slow
+    /// relay sends after the return is still delivered on ``events``.
+    ///
+    /// - Returns: Whether every relay had answered by the time of the return.
+    @discardableResult
+    public func waitForStoredEvents(timeout: TimeInterval? = nil, patienceAfterFirst patience: TimeInterval) async -> Bool {
+        let start = ContinuousClock.now
+        guard await waitForFirstStoredEvents(timeout: timeout) else { return hasReceivedStoredEvents }
+        guard !hasReceivedStoredEvents, !isClosed else { return hasReceivedStoredEvents }
+
+        let elapsed = ContinuousClock.now - start
+        let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        let remaining = timeout.map { max($0 - elapsedSeconds, 0) } ?? patience
+        return await waitForStoredEvents(timeout: min(patience, remaining))
+    }
+
+    /// Whether any relay has sent all its stored events.
+    private var hasFirstStoredEvents: Bool {
+        relaySubscriptions.values.contains(true)
+    }
+
+    /// Waits until one relay has sent its stored events.
+    private func waitForFirstStoredEvents(timeout: TimeInterval?) async -> Bool {
+        guard !hasFirstStoredEvents, !isClosed else { return hasFirstStoredEvents }
+
+        let waiter = UUID()
+        let deadline = timeout.map { timeout in
+            Task { [weak self] in
+                try? await Task.sleep(for: .wait(seconds: timeout))
+                await self?.finishWaitingForFirst(waiter, answered: false)
+            }
+        }
+        defer { deadline?.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                firstAnswerWaiters[waiter] = continuation
+            }
+        } onCancel: {
+            Task { await self.finishWaitingForFirst(waiter, answered: false) }
+        }
+    }
+
+    private func finishWaitingForFirst(_ waiter: UUID, answered: Bool) {
+        firstAnswerWaiters.removeValue(forKey: waiter)?.resume(returning: answered)
+    }
+
+    private func resumeFirstAnswerWaiters(answered: Bool) {
+        let waiters = firstAnswerWaiters.values
+        firstAnswerWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: answered)
+        }
+    }
+
     private func finishWaiting(_ waiter: UUID, storedEventsReceived: Bool) {
         storedEventsWaiters.removeValue(forKey: waiter)?.resume(returning: storedEventsReceived)
     }
 
-    /// Lets everyone waiting for the stored events go, if they are all in.
+    /// Lets everyone waiting for the stored events go, if they are all in —
+    /// and those waiting for the first relay's, as soon as one relay's are.
     private func resumeWaitersIfStoredEventsReceived() {
+        if hasFirstStoredEvents {
+            resumeFirstAnswerWaiters(answered: true)
+        }
         guard hasReceivedStoredEvents else { return }
         resumeWaiters(storedEventsReceived: true)
     }
@@ -1383,6 +1454,7 @@ public actor PoolSubscription {
         // whether or not the relays can still be told.
         defer {
             eventSubject.continuation.finish()
+            resumeFirstAnswerWaiters(answered: hasFirstStoredEvents)
             resumeWaiters(storedEventsReceived: hasReceivedStoredEvents)
         }
 
@@ -1497,6 +1569,13 @@ extension RelayPool.PublishResult {
     /// authenticated (NIP-42's `auth-required:` prefix).
     var wasRefusedForLackOfAuthentication: Bool {
         !success && message?.hasPrefix("auth-required:") == true
+    }
+
+    /// Whether the relay received the event and said no to it — as opposed
+    /// to never having been reached, or not having answered.
+    var wasRejectedByRelay: Bool {
+        if case .eventRejected? = error as? RelayError { return true }
+        return false
     }
 }
 

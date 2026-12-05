@@ -468,10 +468,11 @@ public actor EventCache {
             candidateSets.append(kinds.reduce(into: Set<String>()) { $0.formUnion(kindIndex[$1] ?? []) })
         }
         
-        // Filter by e and p tags. A tag no cached event carries leaves
-        // nothing to match, which is not the same as no condition at all.
-        for (name, values) in [("e", filter.e), ("p", filter.p)] {
-            guard let values else { continue }
+        // Filter by tags. A tag no cached event carries leaves nothing to
+        // match, which is not the same as no condition at all.
+        // Only single-letter tags are indexed; anything else is left to the
+        // event-by-event check that follows.
+        for (name, values) in filter.tagConditions where name.count == 1 {
             candidateSets.append(values.reduce(into: Set<String>()) {
                 $0.formUnion(tagIndex[TagKey(name: name, value: $1)] ?? [])
             })
@@ -510,18 +511,10 @@ public actor EventCache {
             return false
         }
         
-        // Check e tags
-        if let eTags = filter.e {
-            let eventETags = event.tags.filter { $0.count >= 2 && $0[0] == "e" }.map { $0[1] }
-            if !eTags.contains(where: { eventETags.contains($0) }) {
-                return false
-            }
-        }
-        
-        // Check p tags
-        if let pTags = filter.p {
-            let eventPTags = event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1] }
-            if !pTags.contains(where: { eventPTags.contains($0) }) {
+        // Check tag conditions (#e, #p and any other)
+        for (name, values) in filter.tagConditions {
+            let carried = event.tags.filter { $0.count >= 2 && $0[0] == name }.map { $0[1] }
+            if !values.contains(where: { carried.contains($0) }) {
                 return false
             }
         }

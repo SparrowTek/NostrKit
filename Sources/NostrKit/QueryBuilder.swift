@@ -218,8 +218,7 @@ public struct QueryBuilder: Sendable {
         case "p":
             builder.filter.p = values
         default:
-            // Other tags are not supported by the current Filter struct
-            debugLogger.warning("Tag '\(name)' is not supported by Filter. Only 'e' and 'p' tags are supported.")
+            builder.filter.tags = (builder.filter.tags ?? [:]).merging([name: values]) { _, new in new }
         }
         return builder
     }

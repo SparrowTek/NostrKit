@@ -343,6 +343,14 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
                 }
             }
             
+            // Check every other tag condition (#t, #d, …)
+            let otherTagsMatch = (filter.tags ?? [:]).allSatisfy { name, values in
+                values.isEmpty || event.tags.contains { $0.count >= 2 && $0[0] == name && values.contains($0[1]) }
+            }
+            if !otherTagsMatch {
+                continue
+            }
+            
             // If we got here, this filter matches
             return true
         }

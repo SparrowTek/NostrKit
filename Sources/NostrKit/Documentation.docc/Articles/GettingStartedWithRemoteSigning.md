@@ -570,6 +570,52 @@ The reconnection strategy:
 - Maximum attempts: 10
 - Includes jitter to prevent thundering herd
 
+An attempt that was scheduled when the connection dropped stands down if the app has brought the connection back in the meantime — with `reconnect()`, `resume()` or `refreshConnections()` — so a working connection is never taken down again by its own recovery.
+
+## A Signer That Sleeps
+
+A signer that is an app on a phone is suspended a few seconds after it leaves the screen. It is not answering most of the time, and that is its ordinary state, not an error. Three things let a client live with it.
+
+### Resume at launch, without asking
+
+`reconnect()` proves the signer is there with a `ping`, and fails when it is asleep. At launch, use `resume()` instead:
+
+```swift
+// Brings the saved pairing up: opens its relays and listens for answers.
+// Nothing is sent to the signer, so it works while the signer sleeps.
+let hasPairing = try await signerManager.resume()
+```
+
+It returns `false` when no pairing is saved, and does nothing when the connection is already up.
+
+### Refresh when the app comes back to the front
+
+iOS lets an app's sockets die while it is suspended, and they do not say so. When the scene becomes active again:
+
+```swift
+// Reopens the relay connections, subscribes again,
+// and sends once more what is still waiting for an answer.
+await signerManager.refreshConnections()
+```
+
+### Repeat what was not heard
+
+Requests are ephemeral events: a relay hands them to whoever is listening and usually keeps nothing. A request published while the signer slept is gone. With retransmission on, a request that is still waiting is published again at every interval, as a new event with the same request id:
+
+```swift
+signerManager.retransmission = .every(5)   // off by default
+
+// A request may now wait for a signer that has to be woken by hand.
+signerManager.requestTimeouts = .init(approval: 300, automatic: 300, authentication: 300)
+
+// One call can still have a deadline of its own.
+let event = try await signerManager.signEvent(template, timeout: 5)
+```
+
+A signer that already handled the id answers with what it answered before (``BunkerSigner`` keeps its answers for ten minutes) and signs nothing twice; one that was asleep sees the request for the first time. `connect`, whose secret can be used once, and `logout` are never repeated.
+
+`pendingRequestCount` and `lastResponseAt` tell an app whether the signer is keeping something waiting, so that it can offer to open the signer app.
+
 ## Error Handling
 
 ### NIP-46 Errors

@@ -1,15 +1,6 @@
 {
-  "originHash" : "a939700c7bdd244274b9ed1e06fa94cde26a332bdf8413f9f46447279b4995e8",
+  "originHash" : "e05cc9bddffc3e71b83442cb6fcf202ae3a1a07c46dfdfadfa9f21f9609bf6b0",
   "pins" : [
-    {
-      "identity" : "corenostr",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/SparrowTek/CoreNostr.git",
-      "state" : {
-        "revision" : "0e58bf9fdab687696ccb563e65273363e1ff8001",
-        "version" : "4.0.0"
-      }
-    },
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",

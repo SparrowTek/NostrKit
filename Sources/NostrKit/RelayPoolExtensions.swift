@@ -30,6 +30,29 @@ extension RelayPool {
         try await fetchStoredEvents(matching: filters, timeout: timeout).events
     }
     
+    /// Fetches the events relays have stored for `filters`, without letting
+    /// one slow relay hold up the answer.
+    ///
+    /// Like ``fetchEvents(matching:timeout:)``, except that once the first
+    /// relay has sent everything it has, the others get only `patience` more
+    /// seconds. What they have not sent by then is not in the result.
+    ///
+    /// - Parameters:
+    ///   - filters: The filters to match
+    ///   - timeout: The longest the whole fetch waits, in seconds
+    ///   - patience: How long the remaining relays are waited for after the
+    ///     first has finished, in seconds
+    /// - Returns: The matching events received in time, each once
+    public func fetchEvents(
+        matching filters: [Filter],
+        timeout: TimeInterval = 5,
+        patience: TimeInterval
+    ) async throws -> [NostrEvent] {
+        try await collectEvents(matching: filters) { subscription in
+            await subscription.waitForStoredEvents(timeout: timeout, patienceAfterFirst: patience)
+        }.events
+    }
+    
     /// Fetches the events relays have stored that match `filters`, and says
     /// whether that is all of them.
     ///
