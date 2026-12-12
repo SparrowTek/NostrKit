@@ -212,12 +212,65 @@ public struct BunkerClientSession: Codable, Sendable, Identifiable, Equatable {
 public protocol BunkerSessionStore: Sendable {
     func loadSessions() async throws -> [BunkerClientSession]
     func saveSessions(_ sessions: [BunkerClientSession]) async throws
+
+    /// The secrets of `bunker://` URIs that were issued and not used yet.
+    ///
+    /// A store that keeps them lets a URI outlive the process that issued
+    /// it: the user copies it, switches to the client app, the system ends
+    /// the signer app in the background — and the client's `connect` is
+    /// still let in when the signer is next started. A store that does not
+    /// (the default) leaves every URI good only for as long as the process
+    /// that issued it runs.
+    func loadIssuedSecrets() async throws -> [BunkerIssuedSecret]
+
+    /// Replaces the stored secrets with `secrets`: those still unused and
+    /// not expired. A secret lets one client in, so it belongs where keys
+    /// are kept.
+    func saveIssuedSecrets(_ secrets: [BunkerIssuedSecret]) async throws
+}
+
+extension BunkerSessionStore {
+    /// Keeps no secrets: issued URIs do not survive the process.
+    public func loadIssuedSecrets() async throws -> [BunkerIssuedSecret] { [] }
+
+    /// Keeps no secrets.
+    public func saveIssuedSecrets(_ secrets: [BunkerIssuedSecret]) async throws {}
+}
+
+/// The secret of a `bunker://` URI the signer issued, good for one `connect`.
+public struct BunkerIssuedSecret: Codable, Sendable, Hashable {
+    /// The secret as it stands in the URI.
+    public let secret: String
+
+    /// When the URI was issued.
+    public let issuedAt: Date
+
+    /// When it stops being accepted, or `nil` if it does not expire.
+    public let expiresAt: Date?
+
+    public init(secret: String, issuedAt: Date = Date(), expiresAt: Date?) {
+        self.secret = secret
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+    }
+
+    /// Whether the secret has run out by `date`.
+    public func isExpired(at date: Date = Date()) -> Bool {
+        expiresAt.map { $0 <= date } ?? false
+    }
+}
+
+extension BunkerIssuedSecret: CustomStringConvertible, CustomDebugStringConvertible {
+    // A secret lets a client in: it is not something to find in a log.
+    public var description: String { "BunkerIssuedSecret(…)" }
+    public var debugDescription: String { description }
 }
 
 /// Ephemeral session store; sessions vanish with the process. Default when no
 /// store is supplied.
 public actor InMemoryBunkerSessionStore: BunkerSessionStore {
     private var sessions: [BunkerClientSession] = []
+    private var issuedSecrets: [BunkerIssuedSecret] = []
 
     public init() {}
 
@@ -227,6 +280,14 @@ public actor InMemoryBunkerSessionStore: BunkerSessionStore {
 
     public func saveSessions(_ sessions: [BunkerClientSession]) async throws {
         self.sessions = sessions
+    }
+
+    public func loadIssuedSecrets() async throws -> [BunkerIssuedSecret] {
+        issuedSecrets
+    }
+
+    public func saveIssuedSecrets(_ secrets: [BunkerIssuedSecret]) async throws {
+        issuedSecrets = secrets
     }
 }
 
@@ -396,6 +457,23 @@ public struct BunkerConfiguration: Sendable {
     /// the background when it went out has missed it. Zero sends it once.
     public var connectAcknowledgementRepeat: TimeInterval
 
+    /// Seconds the secret of an issued `bunker://` URI is accepted for.
+    ///
+    /// A URI that was copied and never used would otherwise let in whoever
+    /// came by it, for as long as the signer runs. An hour by default: long
+    /// enough to pair a client at leisure. Zero or less means a secret is
+    /// good until it is used or revoked.
+    public var issuedSecretLifetime: TimeInterval
+
+    /// Whether the relay pool the signer was given is used by other parts of
+    /// the app as well.
+    ///
+    /// The signer treats its pool as its own unless told otherwise: stopping
+    /// disconnects every relay in it, and a relay only a revoked session
+    /// needed is removed from it. With this set the signer does neither — it
+    /// closes its own subscription and leaves the pool as it is.
+    public var sharesRelayPool: Bool
+
     public init(
         relays: [String],
         approvalTimeout: TimeInterval = 60,
@@ -409,7 +487,9 @@ public struct BunkerConfiguration: Sendable {
         maxPendingApprovalsPerClient: Int = 10,
         maxUnknownClientResponsesPerMinute: Int = 30,
         answerRetention: TimeInterval = 600,
-        connectAcknowledgementRepeat: TimeInterval = 120
+        connectAcknowledgementRepeat: TimeInterval = 120,
+        issuedSecretLifetime: TimeInterval = 3600,
+        sharesRelayPool: Bool = false
     ) {
         self.relays = relays
         self.approvalTimeout = approvalTimeout
@@ -424,6 +504,8 @@ public struct BunkerConfiguration: Sendable {
         self.maxUnknownClientResponsesPerMinute = maxUnknownClientResponsesPerMinute
         self.answerRetention = answerRetention
         self.connectAcknowledgementRepeat = connectAcknowledgementRepeat
+        self.issuedSecretLifetime = issuedSecretLifetime
+        self.sharesRelayPool = sharesRelayPool
     }
 }
 

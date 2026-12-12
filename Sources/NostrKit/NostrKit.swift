@@ -1,33 +1,28 @@
-/// NostrKit - iOS-specific NOSTR protocol implementation.
+/// NostrKit: what a Nostr app needs from the system.
 ///
-/// NostrKit provides iOS-specific functionality for the NOSTR protocol,
-/// including WebSocket connections, relay management, and networking features
-/// that are specific to Apple platforms.
+/// CoreNostr is the protocol (events, keys, signatures, filters and the NIPs),
+/// written to be shared by every platform. NostrKit adds what is not: WebSocket
+/// connections to relays (`RelayPool`), the Keychain (`SecureKeyStore`), a cache on disk
+/// (`EventCache`), remote signers and wallets (`RemoteSignerManager`,
+/// `WalletConnectManager`), and what a SwiftUI view shows (`NostrEventStream`).
 ///
-/// ## Overview
-/// NostrKit builds on top of CoreNostr to provide:
-/// - WebSocket relay connections using URLSession
-/// - iOS-specific networking and caching
-/// - Platform-optimized performance features
-///
-/// ## Usage
 /// ```swift
 /// import NostrKit
-/// import CoreNostr
 ///
-/// // Use CoreNostr for protocol operations
-/// let keyPair = try CoreNostr.createKeyPair()
-/// let event = try CoreNostr.createTextNote(
-///     keyPair: keyPair,
-///     content: "Hello from iOS!"
-/// )
+/// let pool = RelayPool()
+/// try await pool.addRelay(url: "wss://relay.damus.io")
+/// await pool.connectAll()
 ///
-/// // Use NostrKit for relay operations
-/// let relayService = RelayService()
-/// try relayService.connectToSocket(URL(string: "wss://relay.nostr.com"))
+/// let keyPair = try KeyPair.generate()
+/// let note = try CoreNostr.createTextNote(keyPair: keyPair, content: "Hello")
+/// let results = await pool.publish(note)
 /// ```
 ///
-/// - Note: Import both NostrKit and CoreNostr in your iOS app to access
-///         the full range of NOSTR functionality.
+/// CoreNostr is re-exported below, so `import NostrKit` is the only import an
+/// app needs, and the only one it should write. CoreNostr still has an older
+/// `RelayPool`, `RelayDiscovery` and `ConnectionState` of its own. In a file
+/// that imports both modules `RelayPool()` makes CoreNostr's, and the three
+/// names no longer compile as types unless they are written `NostrKit.RelayPool`
+/// and so on.
 
 @_exported import CoreNostr

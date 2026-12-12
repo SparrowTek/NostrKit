@@ -30,6 +30,30 @@ extension RelayPool {
         try await fetchStoredEvents(matching: filters, timeout: timeout).events
     }
     
+    /// Fetches the events some of the pool's relays have stored that match
+    /// `filters`.
+    ///
+    /// Like ``fetchEvents(matching:timeout:)``, asked of the relays named
+    /// and of no others — see ``subscribe(filters:id:relays:)``.
+    ///
+    /// - Parameters:
+    ///   - filters: The filters to apply
+    ///   - relayURLs: The relays to ask, written as they were added to the pool
+    ///   - timeout: The longest to wait for the relays, in seconds
+    /// - Returns: The matching events
+    /// - Throws: `NostrError.validationError` if no relay is named,
+    ///   `NostrError.notFound` if one that is named is not in the pool, or
+    ///   `CancellationError` if the calling task was cancelled
+    public func fetchEvents(
+        matching filters: [Filter],
+        from relayURLs: [String],
+        timeout: TimeInterval = 5
+    ) async throws -> [NostrEvent] {
+        try await collectEvents(matching: filters, from: relayURLs) { subscription in
+            await subscription.waitForStoredEvents(timeout: timeout)
+        }.events
+    }
+    
     /// Fetches the events relays have stored for `filters`, without letting
     /// one slow relay hold up the answer.
     ///
@@ -102,9 +126,14 @@ extension RelayPool {
     ///   relay.
     private func collectEvents(
         matching filters: [Filter],
+        from relayURLs: [String]? = nil,
         until isDone: @Sendable (PoolSubscription) async -> Bool
     ) async throws -> (events: [NostrEvent], isComplete: Bool) {
-        let subscription = try await subscribe(filters: filters)
+        let subscription = if let relayURLs {
+            try await subscribe(filters: filters, relays: relayURLs)
+        } else {
+            try await subscribe(filters: filters)
+        }
         let events = await subscription.events
         // A task of its own, not this one's child: it ends when the stream
         // does, and must not be cut short by a cancellation that still has

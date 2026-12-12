@@ -845,8 +845,9 @@ struct NIP46BunkerSignerTests {
         )
 
         // `connectAll()` returns only once every dial has resolved, and a
-        // relay that is down takes its whole timeout to do that.
-        await bus.holdConnections()
+        // relay that is down takes its whole timeout to do that. Another is
+        // up in the meantime.
+        await bus.holdConnections(oneRelayUp: true)
         let starting = Task { try await signer.start() }
 
         #expect(await eventually { await bus.subscriptionCount == 1 })

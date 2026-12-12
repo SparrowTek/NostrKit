@@ -1,6 +1,15 @@
 {
-  "originHash" : "e05cc9bddffc3e71b83442cb6fcf202ae3a1a07c46dfdfadfa9f21f9609bf6b0",
+  "originHash" : "d55564d9d00083197bb5a75d79e47e5a1f3d3fc638bdb8f2fe37ee7d64801d67",
   "pins" : [
+    {
+      "identity" : "corenostr",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SparrowTek/CoreNostr.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "fd01d2fe3aa59667991ea4288a71af0e3fe509a9"
+      }
+    },
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",
@@ -15,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-crypto.git",
       "state" : {
-        "revision" : "95ba0316a9b733e92bb6b071255ff46263bbe7dc",
-        "version" : "3.15.1"
+        "revision" : "da9d28d69ebe3894b18376c8f2395c2f37b8448f",
+        "version" : "4.5.2"
       }
     },
     {

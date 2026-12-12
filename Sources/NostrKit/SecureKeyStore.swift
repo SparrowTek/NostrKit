@@ -4,27 +4,30 @@ import CryptoKit
 import Security
 import CommonCrypto
 
-/// A secure storage system for NOSTR keys using the iOS Keychain.
+/// Keeps Nostr key pairs in the Keychain, under names you choose.
 ///
-/// SecureKeyStore provides secure storage and management of NOSTR keys with features like:
-/// - Keychain-based secure storage using Vault
-/// - Multiple identity management with derivation paths
-/// - Key backup and recovery
-/// - Permission-based access control
-/// - Biometric authentication support
+/// A key pair is stored as an *identity*: the key itself, which the system
+/// releases only while the device is unlocked and never copies to another
+/// device, and beside it a name, dates and the ``KeyPermissions`` that say
+/// what the key may be used for. A key stored with `requiresBiometrics` is a
+/// Keychain item that the system hands over only after Face ID or Touch ID.
+///
+/// The store also derives further identities from one it holds
+/// (``deriveIdentity(from:path:name:)``), and writes and reads
+/// password-protected backups (``createBackup(password:)``,
+/// ``restoreBackup(from:password:overwrite:)``).
 ///
 /// ## Example
 /// ```swift
 /// let keyStore = SecureKeyStore()
-/// 
-/// // Store a key pair
-/// try await keyStore.store(keyPair, for: "main")
-/// 
-/// // Retrieve with biometric authentication
-/// let keyPair = try await keyStore.retrieve(identity: "main", authenticationRequired: true)
-/// 
-/// // Derive a new identity
-/// let workIdentity = try await keyStore.deriveIdentity(from: "main", path: "work")
+///
+/// try await keyStore.store(keyPair, for: "main", name: "Personal")
+///
+/// // Asks for Face ID or Touch ID first, whatever the key was stored with
+/// let stored = try await keyStore.retrieve(identity: "main", authenticationRequired: true)
+///
+/// // A further identity, which a backup of "main" brings back with it
+/// let workIdentity = try await keyStore.deriveIdentity(from: "main", path: "work", name: "Work")
 /// ```
 public actor SecureKeyStore {
     
@@ -795,7 +798,7 @@ extension SecureKeyStore {
     /// Decrypts a message using a stored identity
     /// - Parameters:
     ///   - message: The encrypted message
-    ///   - from: The sender's public key
+    ///   - senderPubkey: The sender's public key
     ///   - identity: The identity to use for decryption
     /// - Returns: The decrypted message
     public func decrypt(

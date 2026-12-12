@@ -6,16 +6,22 @@ import CoreNostr
 /// QueryBuilder provides a fluent API for building complex queries with compile-time safety.
 /// It supports all standard NOSTR filter options plus additional convenience methods.
 ///
+/// One builder makes one filter, and the conditions of a filter hold
+/// together: an event has to meet every one of them. A condition given twice
+/// replaces the one given before. To ask for events that meet either of two
+/// sets of conditions, build two queries and subscribe to both with
+/// ``RelayPool/subscribe(queries:id:)``.
+///
 /// ## Example
 /// ```swift
 /// let query = QueryBuilder()
-///     .kinds(.textNote, .metadata)
+///     .kinds(.textNote, .setMetadata)
 ///     .authors(alice, bob)
-///     .since(.lastWeek)
+///     .since(.oneWeek)
 ///     .limit(50)
-///     .build()
-/// 
-/// let events = await cache.query(filter: query)
+///
+/// let cached = await cache.query(builder: query)
+/// let subscription = try await pool.subscribe(query: query)
 /// ```
 public struct QueryBuilder: Sendable {
     
@@ -144,7 +150,9 @@ public struct QueryBuilder: Sendable {
     /// - Returns: Updated query builder
     public func since(_ date: Date) -> QueryBuilder {
         var builder = self
-        builder.filter.since = Int64(date.timeIntervalSince1970)
+        // Through the filter's initializer, which turns a date into seconds
+        // without trapping on one no timestamp can hold.
+        builder.filter.since = Filter(since: date).since
         return builder
     }
     
@@ -167,7 +175,7 @@ public struct QueryBuilder: Sendable {
     /// - Returns: Updated query builder
     public func until(_ date: Date) -> QueryBuilder {
         var builder = self
-        builder.filter.until = Int64(date.timeIntervalSince1970)
+        builder.filter.until = Filter(until: date).until
         return builder
     }
     
@@ -206,6 +214,11 @@ public struct QueryBuilder: Sendable {
     }
     
     /// Filters by a specific tag
+    ///
+    /// An event matches when one of its tags of that name has one of the
+    /// values. Relays index tags with a single-letter name (NIP-01); a
+    /// condition on any other name is one most relays ignore or refuse.
+    ///
     /// - Parameters:
     ///   - name: Tag name (e.g., "e", "p", "t")
     ///   - values: Array of values to match for this tag
@@ -258,11 +271,15 @@ public struct QueryBuilder: Sendable {
         self.hashtags(hashtags)
     }
     
-    /// Filters by hashtags
-    /// - Parameter hashtags: Array of hashtags to match (without # prefix)
+    /// Filters by hashtags (`t` tags)
+    ///
+    /// A leading `#` is dropped and the hashtag is lower-cased, which is how
+    /// hashtags are written in events (NIP-24).
+    ///
+    /// - Parameter hashtags: Array of hashtags to match
     /// - Returns: Updated query builder
     public func hashtags(_ hashtags: [String]) -> QueryBuilder {
-        tag("t", values: hashtags.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#")) })
+        QueryBuilder(from: FilterBuilder(from: filter).hashtags(hashtags).build())
     }
     
     // MARK: - Limit
@@ -326,19 +343,19 @@ public struct QueryBuilder: Sendable {
         since(.oneHour)
     }
     
-    /// Filters for events from today
+    /// Filters for events from the last 24 hours
     /// - Returns: Updated query builder
     public func today() -> QueryBuilder {
         since(.oneDay)
     }
     
-    /// Filters for events from this week
+    /// Filters for events from the last seven days
     /// - Returns: Updated query builder
     public func thisWeek() -> QueryBuilder {
         since(.oneWeek)
     }
     
-    /// Filters for events from this month
+    /// Filters for events from the last month
     /// - Returns: Updated query builder
     public func thisMonth() -> QueryBuilder {
         since(.oneMonth)
@@ -419,7 +436,6 @@ extension QueryBuilder {
         QueryBuilder()
             .kinds(.textNote)
             .referencingEvents(event.id)
-            .tag("e", values: [event.id])
     }
     
     /// Creates a query for replies to multiple events
@@ -447,21 +463,28 @@ extension QueryBuilder {
             .authors(followList.follows.map { $0.pubkey })
     }
     
-    /// Creates a query for thread events
-    /// - Parameters:
-    ///   - rootEvent: The root event of the thread
-    ///   - includeRoot: Whether to include the root event
+    /// Creates a query for the events of a thread: the notes that name its
+    /// root in an `e` tag, which every reply in a thread does (NIP-10).
+    ///
+    /// The root itself is not among them — it is the event passed in.
+    ///
+    /// - Parameter rootEvent: The root event of the thread
     /// - Returns: Query builder configured for thread events
-    public static func thread(rootEvent: NostrEvent, includeRoot: Bool = true) -> QueryBuilder {
-        var builder = QueryBuilder()
+    public static func thread(rootEvent: NostrEvent) -> QueryBuilder {
+        QueryBuilder()
             .kinds(.textNote)
-            .tag("e", values: [rootEvent.id])
-        
-        if includeRoot {
-            builder = builder.ids(rootEvent.id)
-        }
-        
-        return builder
+            .referencingEvents(rootEvent.id)
+    }
+    
+    /// Creates a query for the events of a thread.
+    ///
+    /// `includeRoot` cannot be honoured: the conditions of a filter all hold
+    /// at once, and no event is both the root and a note that names it —
+    /// asked for together they matched nothing. The query is the one of
+    /// ``thread(rootEvent:)``.
+    @available(*, deprecated, message: "includeRoot cannot be honoured by one filter: use thread(rootEvent:), and ask for the root with a second query, QueryBuilder().ids(rootEvent.id), passed along to subscribe(queries:).")
+    public static func thread(rootEvent: NostrEvent, includeRoot: Bool) -> QueryBuilder {
+        thread(rootEvent: rootEvent)
     }
 }
 

@@ -96,11 +96,10 @@ struct ProfileManagerTests {
         )
 
         // Bob is dropped and Carol added.
-        let updated = try ProfileManager.contactListEvent(
+        let updated = try ProfileManager.contactListTemplate(
             contacts: [alice, carol],
             relayList: [:],
-            replacing: current,
-            keyPair: me
+            replacing: current
         )
 
         #expect(updated.kind == 3)
@@ -110,23 +109,22 @@ struct ProfileManagerTests {
             ["p", carol]
         ])
         #expect(updated.content == current.content)
-        #expect(updated.createdAt > current.createdAt)
-        #expect(ProfileManager.ContactList(from: updated)?.contacts == [alice, carol])
+        #expect(updated.created_at > current.createdAt)
+        #expect(ProfileManager.ContactList(from: updated.unsigned(by: me.publicKey))?.contacts == [alice, carol])
     }
 
     @Test("a contact list's relays are replaced when new ones are given, and a first list starts empty")
     func contactListRelays() throws {
         let current = try event(kind: 3, tags: [["p", alice]], content: "old")
 
-        let updated = try ProfileManager.contactListEvent(
+        let updated = try ProfileManager.contactListTemplate(
             contacts: [alice],
             relayList: ["wss://new.example.com": ProfileManager.ContactList.RelayUsage(read: true, write: false)],
-            replacing: current,
-            keyPair: me
+            replacing: current
         )
         #expect(try object(updated.content) == ["wss://new.example.com": ["read": true, "write": false]] as NSDictionary)
 
-        let first = try ProfileManager.contactListEvent(contacts: [bob, alice], relayList: [:], replacing: nil, keyPair: me)
+        let first = try ProfileManager.contactListTemplate(contacts: [bob, alice], relayList: [:], replacing: nil)
         #expect(first.tags == [alice, bob].sorted().map { ["p", $0] })
         #expect(first.content.isEmpty)
     }
@@ -149,78 +147,229 @@ struct ProfileManagerTests {
         try me.encryptNIP44(message: json, to: me.publicKey)
     }
 
+    /// The mute list with `pubkey` on it, or `nil` if that changes nothing.
+    private func muting(_ pubkey: PublicKey, privately: Bool = false, in current: NostrEvent?) async throws -> UnsignedEvent? {
+        try await ProfileManager.listTemplate(
+            adding: .pubkey(pubkey, relay: nil, petname: nil),
+            to: .mute,
+            privately: privately,
+            in: current,
+            signer: KeyPairSigner(me)
+        )
+    }
+
+    /// The mute list without `pubkey`, or `nil` if that changes nothing.
+    private func unmuting(_ pubkey: PublicKey, in current: NostrEvent?) async throws -> UnsignedEvent? {
+        try await ProfileManager.listTemplate(
+            removing: .pubkey(pubkey, relay: nil, petname: nil),
+            from: .mute,
+            in: current,
+            signer: KeyPairSigner(me)
+        )
+    }
+
     @Test("muting adds one entry and leaves every other entry, public and private, as it was")
-    func muting() throws {
+    func muting() async throws {
         let current = try muteList(encryptedWith: nip44)
 
-        let updated = try #require(try ProfileManager.muteListEvent(muting: bob, in: current, keyPair: me))
+        let updated = try #require(try await muting(bob, in: current))
 
         #expect(updated.kind == 10000)
         #expect(updated.tags == current.tags + [["p", bob]])
         // The private part, untouched to the byte.
         #expect(updated.content == current.content)
-        #expect(updated.createdAt > current.createdAt)
+        #expect(updated.created_at > current.createdAt)
     }
 
     @Test("muting someone who is muted already, in public or in private, changes nothing")
-    func mutingTwice() throws {
+    func mutingTwice() async throws {
         let current = try muteList(encryptedWith: nip44)
 
-        #expect(try ProfileManager.muteListEvent(muting: alice, in: current, keyPair: me) == nil)
-        #expect(try ProfileManager.muteListEvent(muting: carol, in: current, keyPair: me) == nil)
+        #expect(try await muting(alice, in: current) == nil)
+        #expect(try await muting(carol, in: current) == nil)
+        #expect(try await muting(alice, privately: true, in: current) == nil)
+        #expect(try await muting(carol, privately: true, in: current) == nil)
     }
 
     @Test("the first mute makes a list of one")
-    func firstMute() throws {
-        let list = try #require(try ProfileManager.muteListEvent(muting: alice, in: nil, keyPair: me))
+    func firstMute() async throws {
+        let list = try #require(try await muting(alice, in: nil))
 
         #expect(list.tags == [["p", alice]])
         #expect(list.content.isEmpty)
-        #expect(try ProfileManager.muteListEvent(unmuting: alice, in: nil, keyPair: me) == nil)
+        #expect(try await unmuting(alice, in: nil) == nil)
+    }
+
+    @Test("muting in private adds the entry where only the owner can read it, and keeps what is there")
+    func mutingPrivately() async throws {
+        let current = try muteList(encryptedWith: nip44)
+
+        let updated = try #require(try await muting(bob, privately: true, in: current))
+
+        #expect(updated.tags == current.tags)
+        #expect(!updated.content.contains(bob))
+        #expect(try NIP51.decryptPrivateItems(from: updated.content, keyPair: me) == [
+            ["p", carol], ["word", "spoilers"], ["x", "something else"], ["p", bob]
+        ])
+
+        // A first private mute makes a list with nothing in its tags.
+        let first = try #require(try await muting(bob, privately: true, in: nil))
+        #expect(first.tags.isEmpty)
+        #expect(try NIP51.decryptPrivateItems(from: first.content, keyPair: me) == [["p", bob]])
     }
 
     @Test("unmuting removes the entry from the public part and leaves the rest")
-    func unmutingAPublicEntry() throws {
+    func unmutingAPublicEntry() async throws {
         let current = try muteList(encryptedWith: nip44)
 
-        let updated = try #require(try ProfileManager.muteListEvent(unmuting: alice, in: current, keyPair: me))
+        let updated = try #require(try await unmuting(alice, in: current))
 
         #expect(updated.tags == current.tags.filter { $0 != ["p", alice] })
         #expect(updated.content == current.content)
-        #expect(try ProfileManager.muteListEvent(unmuting: bob, in: current, keyPair: me) == nil)
+        #expect(try await unmuting(bob, in: current) == nil)
     }
 
     @Test("unmuting someone muted in private removes them there and keeps the other private entries")
-    func unmutingAPrivateEntry() throws {
+    func unmutingAPrivateEntry() async throws {
         for encrypt in [nip44, { try self.me.encrypt(message: $0, to: self.me.publicKey) }] {
             let current = try muteList(encryptedWith: encrypt)
 
-            let updated = try #require(try ProfileManager.muteListEvent(unmuting: carol, in: current, keyPair: me))
+            let updated = try #require(try await unmuting(carol, in: current))
 
             #expect(updated.tags == current.tags)
-            #expect(try ProfileManager.privateTags(in: updated.content, keyPair: me) == [["word", "spoilers"], ["x", "something else"]])
+            #expect(try NIP51.decryptPrivateItems(from: updated.content, keyPair: me) == [["word", "spoilers"], ["x", "something else"]])
             // Written back the way lists are encrypted now.
             #expect(!updated.content.contains("?iv="))
         }
     }
 
     @Test("a private part that cannot be read is neither rewritten nor guessed at")
-    func unreadablePrivatePart() throws {
+    func unreadablePrivatePart() async throws {
         let current = try event(kind: 10000, tags: [["p", alice]], content: "not something that decrypts")
 
         // Alice is in the part that can be read, and comes off it.
-        let updated = try #require(try ProfileManager.muteListEvent(unmuting: alice, in: current, keyPair: me))
+        let updated = try #require(try await unmuting(alice, in: current))
         #expect(updated.tags.isEmpty)
         #expect(updated.content == current.content)
 
         // Whether Bob is on the list cannot be told.
-        #expect(throws: (any Error).self) {
-            try ProfileManager.muteListEvent(unmuting: bob, in: current, keyPair: me)
+        await #expect(throws: (any Error).self) {
+            try await unmuting(bob, in: current)
         }
-        // Muting him is safe either way.
-        let muted = try #require(try ProfileManager.muteListEvent(muting: bob, in: current, keyPair: me))
+        // Muting him in public is safe either way.
+        let muted = try #require(try await muting(bob, in: current))
         #expect(muted.tags == [["p", alice], ["p", bob]])
         #expect(muted.content == current.content)
+        // In private it would mean writing the private part anew, without
+        // what is in it.
+        await #expect(throws: (any Error).self) {
+            try await muting(bob, privately: true, in: current)
+        }
+    }
+
+    // MARK: - Lists
+
+    @Test("setting a list's public items leaves its private part, and the tags that are not items, as they were")
+    func settingPublicItems() async throws {
+        let current = try muteList(encryptedWith: nip44)
+
+        let updated = try await ProfileManager.listTemplate(
+            type: .mute,
+            items: [.pubkey(bob, relay: nil, petname: nil), .word("spam")],
+            name: nil,
+            encrypted: false,
+            replacing: current,
+            signer: KeyPairSigner(me)
+        )
+
+        #expect(updated.kind == 10000)
+        #expect(updated.tags == [["future", "tag"], ["p", bob], ["word", "spam"]])
+        #expect(updated.content == current.content)
+        #expect(updated.created_at > current.createdAt)
+    }
+
+    @Test("setting a list's private items leaves its public part, and the private tags that are not items, as they were")
+    func settingPrivateItems() async throws {
+        for encrypt in [nip44, { try self.me.encrypt(message: $0, to: self.me.publicKey) }] {
+            let current = try muteList(encryptedWith: encrypt)
+
+            let updated = try await ProfileManager.listTemplate(
+                type: .mute,
+                items: [.pubkey(bob, relay: nil, petname: nil)],
+                name: "Muted",
+                encrypted: true,
+                replacing: current,
+                signer: KeyPairSigner(me)
+            )
+
+            #expect(updated.tags == [["name", "Muted"]] + current.tags)
+            #expect(try NIP51.decryptPrivateItems(from: updated.content, keyPair: me) == [["x", "something else"], ["p", bob]])
+            #expect(!updated.content.contains("?iv="))
+
+            // No private items, and nothing else in private: no private part.
+            let emptied = try await ProfileManager.listTemplate(
+                type: .mute,
+                items: [],
+                name: nil,
+                encrypted: true,
+                replacing: try event(kind: 10000, tags: [["p", alice]], content: try encrypt(#"[["p","\#(carol)"]]"#)),
+                signer: KeyPairSigner(me)
+            )
+            #expect(emptied.tags == [["p", alice]])
+            #expect(emptied.content.isEmpty)
+        }
+    }
+
+    @Test("a private part that cannot be read is not replaced by a set of private items")
+    func settingPrivateItemsNeedsThePrivatePart() async throws {
+        let current = try event(kind: 10000, tags: [["p", alice]], content: "not something that decrypts")
+
+        await #expect(throws: (any Error).self) {
+            try await ProfileManager.listTemplate(
+                type: .mute,
+                items: [.pubkey(bob, relay: nil, petname: nil)],
+                name: nil,
+                encrypted: true,
+                replacing: current,
+                signer: KeyPairSigner(me)
+            )
+        }
+    }
+
+    @Test("a URL is written as a relay in a list of relays, and as a reference everywhere else")
+    func urlsInLists() async throws {
+        let page = ProfileManager.UserList.ListItem.relay("https://example.com/page")
+        let relay = ProfileManager.UserList.ListItem.relay("wss://relay.example.com")
+
+        #expect(page.tag(in: .bookmark) == ["r", "https://example.com/page"])
+        #expect(relay.tag(in: .searchRelays) == ["relay", "wss://relay.example.com"])
+        #expect(relay.tag(in: .blockedRelays) == ["relay", "wss://relay.example.com"])
+
+        // A bookmarked page stays a bookmarked page when another is added.
+        let bookmarks = try event(kind: 10003, tags: [["e", String(repeating: "cd", count: 32)], ["r", "https://example.com/page"]])
+        let added = try #require(try await ProfileManager.listTemplate(
+            adding: .relay("https://example.com/other"),
+            to: .bookmark,
+            in: bookmarks,
+            signer: KeyPairSigner(me)
+        ))
+        #expect(added.tags == bookmarks.tags + [["r", "https://example.com/other"]])
+
+        // A relay this library wrote the old way is found, and taken off.
+        let searchRelays = try event(kind: 10007, tags: [["r", "wss://old.example.com"], ["relay", "wss://relay.example.com"]])
+        #expect(try await ProfileManager.listTemplate(
+            adding: .relay("wss://old.example.com"),
+            to: .searchRelays,
+            in: searchRelays,
+            signer: KeyPairSigner(me)
+        ) == nil)
+        let removed = try #require(try await ProfileManager.listTemplate(
+            removing: .relay("wss://old.example.com"),
+            from: .searchRelays,
+            in: searchRelays,
+            signer: KeyPairSigner(me)
+        ))
+        #expect(removed.tags == [["relay", "wss://relay.example.com"]])
     }
 
     // MARK: - Against a relay

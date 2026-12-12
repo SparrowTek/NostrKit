@@ -81,12 +81,14 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
         await mockRelay.setMockEvents(mockEvents)
         try await mockRelay.connect()
         mockRelays[url] = mockRelay
+        announceStates()
     }
     
     func removeRelay(_ url: URL) async {
         if let relay = mockRelays[url] {
             await relay.disconnect()
             mockRelays.removeValue(forKey: url)
+            announceStates()
         }
     }
 
@@ -121,6 +123,44 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
     func connectAll() async {
         // Mocks eagerly connect in addRelay
     }
+
+    // MARK: - Connection states
+
+    private typealias RelayStates = [String: NostrKit.RelayPool.ConnectionState]
+
+    private var stateObservers: [UUID: AsyncStream<RelayStates>.Continuation] = [:]
+
+    /// The mock's relays are connected for as long as they are in it.
+    private var currentStates: RelayStates {
+        RelayStates(uniqueKeysWithValues: mockRelays.keys.map { ($0.absoluteString, .connected) })
+    }
+
+    func relayStates() -> AsyncStream<[String: NostrKit.RelayPool.ConnectionState]> {
+        let (stream, continuation) = AsyncStream.makeStream(of: RelayStates.self)
+        let id = UUID()
+        stateObservers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.forgetStateObserver(id) }
+        }
+        continuation.yield(currentStates)
+        return stream
+    }
+
+    private func forgetStateObserver(_ id: UUID) {
+        stateObservers[id] = nil
+    }
+
+    private func announceStates() {
+        let states = currentStates
+        for observer in stateObservers.values {
+            observer.yield(states)
+        }
+    }
+
+    /// What the mock's relays have stored: the mock events that match.
+    func storedEvents(matching filters: [Filter], timeout: TimeInterval) async throws -> [NostrEvent] {
+        mockEvents.filter { matchesAnyFilter(event: $0, filters: filters) }
+    }
     
     func disconnectAll() async {
         for relay in mockRelays.values {
@@ -129,6 +169,7 @@ actor MockRelayPool: RelayPoolProtocol, WalletRelayPool {
         mockRelays.removeAll()
         activeSubscriptions.removeAll()
         publishedEvents.removeAll()
+        announceStates()
     }
     
     func publish(_ event: NostrEvent) async -> [NostrKit.RelayPool.PublishResult] {

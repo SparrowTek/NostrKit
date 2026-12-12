@@ -56,7 +56,7 @@ public extension NostrCrypto {
     /// 
     /// - Parameter count: The number of random bytes to generate
     /// - Returns: Random bytes as Data
-    /// - Throws: ``NostrError/cryptographyError(_:)`` if random generation fails
+    /// - Throws: ``NostrError/cryptographyError(operation:reason:)`` if random generation fails
     static func randomBytes(count: Int) throws -> Data {
         guard count > 0 else { return Data() }
         
@@ -89,7 +89,7 @@ public extension NostrCrypto {
     ///   - key: The secret key
     ///   - message: The message to authenticate
     /// - Returns: 32-byte HMAC result
-    /// - Throws: ``NostrError/cryptographyError(_:)`` if HMAC computation fails
+    /// - Note: Marked `throws`, but computing an HMAC does not fail.
     static func hmacSHA256(key: Data, message: Data) throws -> Data {
         let mac = HMAC<CryptoKit.SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key))
         return Data(mac)
@@ -102,7 +102,7 @@ public extension NostrCrypto {
     ///   - key: 32-byte encryption key
     ///   - iv: 16-byte initialization vector
     /// - Returns: Encrypted data
-    /// - Throws: ``NostrError/encryptionError(_:)`` if encryption fails
+    /// - Throws: ``NostrError/encryptionError(operation:reason:)`` if encryption fails
     static func aesEncrypt(plaintext: Data, key: Data, iv: Data) throws -> Data {
         guard key.count == kCCKeySizeAES256 else { throw NostrError.encryptionError(operation: .encrypt, reason: "Key must be 32 bytes") }
         guard iv.count == kCCBlockSizeAES128 else { throw NostrError.encryptionError(operation: .encrypt, reason: "IV must be 16 bytes") }
@@ -123,7 +123,7 @@ public extension NostrCrypto {
     ///   - key: 32-byte decryption key
     ///   - iv: 16-byte initialization vector
     /// - Returns: Decrypted data
-    /// - Throws: ``NostrError/encryptionError(_:)`` if decryption fails
+    /// - Throws: ``NostrError/encryptionError(operation:reason:)`` if decryption fails
     static func aesDecrypt(ciphertext: Data, key: Data, iv: Data) throws -> Data {
         guard key.count == kCCKeySizeAES256 else { throw NostrError.encryptionError(operation: .decrypt, reason: "Key must be 32 bytes") }
         guard iv.count == kCCBlockSizeAES128 else { throw NostrError.encryptionError(operation: .decrypt, reason: "IV must be 16 bytes") }

@@ -391,6 +391,79 @@ struct RelayServiceSocketTests {
         await pool.disconnectAll()
     }
 
+    @Test("a reader that is behind loses nothing: the socket waits for it")
+    func slowReaderLosesNothing() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        // A buffer far smaller than what is about to arrive.
+        let service = RelayService(url: url, bufferSize: 8, pingInterval: 0)
+        try await service.connect()
+        #expect(await eventually { server.acceptedConnectionCount == 1 })
+        let stream = await service.messages
+
+        let count = 300
+        for index in 0..<count {
+            server.send(#"["NOTICE","notice \#(index)"]"#)
+        }
+        // Nobody reads yet. The buffer is full after eight, and the rest
+        // wait on the socket rather than push the first ones out.
+        try await Task.sleep(for: .milliseconds(300))
+
+        let received = StreamRecorder<RelayMessage>()
+        let recording = Task { await received.record(stream) }
+        defer { recording.cancel() }
+
+        #expect(await eventually(timeout: 10) { await received.elements.count == count })
+        #expect(await received.elements.compactMap(\.noticeText) == (0..<count).map { "notice \($0)" })
+        #expect(await service.statistics.dropped == 0)
+
+        await service.disconnect()
+    }
+
+    @Test("a stream nobody reads does not stop the connection from answering the relay")
+    func unreadStreamDoesNotStallTheConnection() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+
+        let keyPair = try KeyPair.generate()
+        let service = RelayService(url: url, bufferSize: 4, pingInterval: 0)
+        await service.setDeliveryPatience(.milliseconds(100))
+        await service.setAuthenticator { challenge in
+            try CoreNostr.authenticate(challenge: challenge, keyPair: keyPair)
+        }
+        try await service.connect()
+        #expect(await eventually { server.acceptedConnectionCount == 1 })
+
+        // Far more than the buffer holds, to a client that reads none of it,
+        // and then a challenge.
+        for index in 0..<40 {
+            server.send(#"["NOTICE","unread \#(index)"]"#)
+        }
+        server.send(#"["AUTH","after-the-flood"]"#)
+
+        // The challenge is behind forty messages nobody takes. It is still
+        // reached, and answered.
+        #expect(await eventually(timeout: 5) { server.receivedFrames.contains { $0.hasPrefix(#"["AUTH""#) } })
+        #expect(await service.statistics.dropped > 0)
+
+        // What was read first is what arrived first: the oldest are kept.
+        let stream = await service.messages
+        let received = StreamRecorder<RelayMessage>()
+        let recording = Task { await received.record(stream) }
+        defer { recording.cancel() }
+        #expect(await eventually { await received.elements.count >= 4 })
+        #expect(await received.elements.prefix(4).compactMap(\.noticeText) == (0..<4).map { "unread \($0)" })
+
+        // And once it is read again, messages get through as before.
+        server.send(#"["NOTICE","read at last"]"#)
+        #expect(await eventually(timeout: 5) { await received.elements.contains { $0.noticeText == "read at last" } })
+
+        await service.disconnect()
+    }
+
     // MARK: - Verifying what relays send
 
     @Test("an event that is not authentic is discarded, and counted")

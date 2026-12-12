@@ -244,7 +244,7 @@ struct EnhancedSecureKeyStoreTests {
     func purposes() async throws {
         try await withKeyStores { open, _ in
             let store = open()
-            try await store.generateKeyPair(identity: "reader", permissions: permissions(canSign: false))
+            _ = try await store.generateKeyPair(identity: "reader", permissions: permissions(canSign: false))
 
             _ = try await store.retrieve(identity: "reader", purpose: .decryption)
             _ = try await store.retrieve(identity: "reader")
@@ -264,7 +264,7 @@ struct EnhancedSecureKeyStoreTests {
     @Test("a limit on uses holds across launches")
     func usageLimit() async throws {
         try await withKeyStores { open, _ in
-            try await open().generateKeyPair(identity: "limited", permissions: permissions(usageLimit: 2))
+            _ = try await open().generateKeyPair(identity: "limited", permissions: permissions(usageLimit: 2))
 
             _ = try await open().retrieve(identity: "limited")
             // A use that was refused is not a use.
@@ -284,11 +284,11 @@ struct EnhancedSecureKeyStoreTests {
     func validity() async throws {
         try await withKeyStores { open, _ in
             let store = open()
-            try await store.generateKeyPair(
+            _ = try await store.generateKeyPair(
                 identity: "expired",
                 permissions: permissions(validUntil: Date().addingTimeInterval(-1))
             )
-            try await store.generateKeyPair(
+            _ = try await store.generateKeyPair(
                 identity: "not yet",
                 permissions: permissions(validFrom: Date().addingTimeInterval(3_600))
             )

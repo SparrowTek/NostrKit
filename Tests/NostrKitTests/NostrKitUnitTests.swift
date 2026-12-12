@@ -23,7 +23,7 @@ struct NostrKitUnitTests {
     }
     
     private func generateTestEventId(_ seed: String) -> String {
-        return NostrCrypto.sha256(seed.data(using: .utf8)!).map { String(format: "%02x", $0) }.joined()
+        return NostrCrypto.sha256(Data(seed.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     
     // MARK: - ProfileManager Tests
@@ -372,7 +372,7 @@ struct NostrKitUnitTests {
         let shortKey = Data(repeating: 0x00, count: 16)
         let iv = Data(repeating: 0x01, count: 16)
         
-        await #expect(throws: NostrError.self) {
+        #expect(throws: NostrError.self) {
             _ = try NostrCrypto.aesEncrypt(
                 plaintext: plaintext,
                 key: shortKey,
@@ -383,7 +383,7 @@ struct NostrKitUnitTests {
         let key = Data(repeating: 0x00, count: 32)
         let shortIv = Data(repeating: 0x02, count: 8)
         
-        await #expect(throws: NostrError.self) {
+        #expect(throws: NostrError.self) {
             _ = try NostrCrypto.aesEncrypt(
                 plaintext: plaintext,
                 key: key,
@@ -690,16 +690,19 @@ struct NostrKitUnitTests {
     ]
     
     @Test("A private list keeps its items out of the event's public tags")
-    func testPrivateListHidesItsItems() throws {
+    func testPrivateListHidesItsItems() async throws {
         let keyPair = try createTestKeyPair()
+        let signer = KeyPairSigner(keyPair)
         
-        let event = try ProfileManager.listEvent(
+        let template = try await ProfileManager.listTemplate(
             type: .mute,
             items: Self.listItems,
             name: "Muted",
             encrypted: true,
-            keyPair: keyPair
+            replacing: nil,
+            signer: signer
         )
+        let event = try await signer.signChecked(template, as: keyPair.publicKey)
         
         // Nothing an onlooker can read says who or what is on the list.
         #expect(event.tags == [["name", "Muted"]])
@@ -707,28 +710,28 @@ struct NostrKitUnitTests {
         for item in Self.listItems {
             #expect(!event.content.contains(item.tag[1]))
         }
-        #expect(try KeyPair.verifyEvent(event))
         
         // The owner reads all of it back.
-        let items = try ProfileManager.privateItems(in: event.content, keyPair: keyPair)
-        #expect(items.map(\.tag) == Self.listItems.map(\.tag))
+        let items = try NIP51.decryptPrivateItems(from: event.content, keyPair: keyPair)
+        #expect(items == Self.listItems.map(\.tag))
         
         // Nobody else does.
         #expect(throws: (any Error).self) {
-            try ProfileManager.privateItems(in: event.content, keyPair: try KeyPair.generate())
+            try NIP51.decryptPrivateItems(from: event.content, keyPair: try KeyPair.generate())
         }
     }
     
     @Test("A public list carries its items as tags and has no content")
-    func testPublicListItems() throws {
+    func testPublicListItems() async throws {
         let keyPair = try createTestKeyPair()
         
-        let event = try ProfileManager.listEvent(
+        let event = try await ProfileManager.listTemplate(
             type: .mute,
             items: Self.listItems,
             name: nil,
             encrypted: false,
-            keyPair: keyPair
+            replacing: nil,
+            signer: KeyPairSigner(keyPair)
         )
         
         #expect(event.content.isEmpty)
@@ -764,8 +767,8 @@ struct NostrKitUnitTests {
         let legacy = try keyPair.encrypt(message: json, to: keyPair.publicKey)
         #expect(legacy.contains("?iv="))
         
-        let items = try ProfileManager.privateItems(in: legacy, keyPair: keyPair)
-        #expect(items.map(\.tag) == Self.listItems.map(\.tag))
+        let items = try NIP51.decryptPrivateItems(from: legacy, keyPair: keyPair)
+        #expect(items.compactMap(ProfileManager.UserList.ListItem.init(fromTag:)) == Self.listItems)
     }
     
     @Test("Each kind of list has the kind NIP-51 gives it, and no two share one")
@@ -799,90 +802,6 @@ struct NostrKitUnitTests {
         #expect(SocialManager.total(of: [.max, .max, .max]) == .max)
     }
     
-    @Test("SocialManager data structures work correctly")
-    func testSocialManagerFollowList() async throws {
-        let keyPair = try createTestKeyPair()
-        
-        // Test ZapRequest structure
-        let zapRequest = SocialManager.ZapRequest(
-            id: "zap_request_id",
-            recipient: keyPair.publicKey,
-            amount: 1000,
-            comment: "Great post!",
-            relays: ["wss://relay1.com", "wss://relay2.com"],
-            event: try createTestEvent(keyPair: keyPair, kind: 9734),
-            lnurl: "lnurl1234567890abcdef"
-        )
-        
-        #expect(zapRequest.recipient == keyPair.publicKey)
-        #expect(zapRequest.amount == 1000)
-        #expect(zapRequest.comment == "Great post!")
-        #expect(zapRequest.relays.count == 2)
-        
-        // Test Community structure
-        let community = SocialManager.Community(
-            id: "test_community",
-            name: "Test Community",
-            description: "A community for testing",
-            moderators: [keyPair.publicKey],
-            rules: ["Be respectful", "No spam"]
-        )
-        
-        #expect(community.id == "test_community")
-        #expect(community.name == "Test Community")
-        #expect(community.moderators.contains(keyPair.publicKey))
-        #expect(community.rules.count == 2)
-        
-        // Test Community from event
-        let communityEvent = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: 34550,
-            tags: [
-                ["d", "community_id"],
-                ["p", keyPair.publicKey, "moderator"],
-                ["relay", "wss://community-relay.com"]
-            ],
-            content: """
-            {
-                "name": "Parsed Community",
-                "description": "Community parsed from event",
-                "rules": ["Rule 1", "Rule 2"]
-            }
-            """
-        )
-        
-        guard let parsedCommunity = SocialManager.Community(from: communityEvent) else {
-            throw NostrError.serializationError(type: "Community", reason: "Failed to parse community")
-        }
-        
-        #expect(parsedCommunity.id == "community_id")
-        #expect(parsedCommunity.name == "Parsed Community")
-        #expect(parsedCommunity.moderators.contains(keyPair.publicKey))
-        #expect(parsedCommunity.rules.count == 2)
-        #expect(parsedCommunity.relay == "wss://community-relay.com")
-        
-        // Test Notification structure
-        let notification = SocialManager.Notification(
-            id: "notification_id",
-            type: .mention,
-            event: try createTestEvent(keyPair: keyPair),
-            actor: keyPair.publicKey,
-            createdAt: Date()
-        )
-        
-        #expect(notification.type == .mention)
-        #expect(notification.actor == keyPair.publicKey)
-        #expect(notification.isRead == false)
-        
-        // Test NotificationType enum
-        let allTypes = SocialManager.NotificationType.allCases
-        #expect(allTypes.contains(.mention))
-        #expect(allTypes.contains(.reply))
-        #expect(allTypes.contains(.zap))
-        #expect(allTypes.count >= 7)
-    }
-
     // MARK: - RelayService reconnect-safety
 
     /// Regression for the CODEX finding: after `disconnect()` finishes the

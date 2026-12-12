@@ -28,7 +28,9 @@ public actor LoggingConfiguration {
     // MARK: - Properties
     
     private var isEnabled = true
-    private var logLevel: OSLogType = .default
+    /// Everything, until the app says otherwise: the system log decides for
+    /// itself which levels it keeps.
+    private var logLevel: OSLogType = .debug
     private var categories: Set<LogCategory> = Set(LogCategory.allCases)
     private var sensitiveDataRedaction = true
     private var performanceSampling: Double = 1.0 // 100% by default
@@ -41,7 +43,11 @@ public actor LoggingConfiguration {
         isEnabled = enabled
     }
     
-    /// Sets the minimum log level
+    /// Sets the least important level that is still logged.
+    ///
+    /// From least to most important the levels are `.debug`, `.info`,
+    /// `.default`, `.error` and `.fault`. NostrKit's loggers write their
+    /// warnings as `.error` and their errors as `.fault`.
     public func setLogLevel(_ level: OSLogType) {
         logLevel = level
     }
@@ -76,7 +82,7 @@ public actor LoggingConfiguration {
     func shouldLog(category: LogCategory, level: OSLogType) -> Bool {
         guard isEnabled else { return false }
         guard categories.contains(category) else { return false }
-        return level.rawValue >= logLevel.rawValue
+        return level.importance >= logLevel.importance
     }
     
     func shouldSamplePerformance() -> Bool {
@@ -96,6 +102,22 @@ public actor LoggingConfiguration {
     
     var redactSensitiveData: Bool {
         sensitiveDataRedaction
+    }
+}
+
+private extension OSLogType {
+    /// Where the level stands among the five, least important first.
+    ///
+    /// The raw values are no such order: `.default` is 0, `.info` 1 and
+    /// `.debug` 2.
+    var importance: Int {
+        switch self {
+        case .debug: 0
+        case .info: 1
+        case .error: 3
+        case .fault: 4
+        default: 2
+        }
     }
 }
 

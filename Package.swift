@@ -21,14 +21,20 @@ let package = Package(
             targets: ["NostrKit"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/SparrowTek/CoreNostr.git", branch: "main"),
 //        .package(url: "https://github.com/SparrowTek/CoreNostr.git", from: "4.0.0"),
-        .package(path: "../CoreNostr"),
+//        .package(path: "../CoreNostr"),
     ],
     targets: [
         .target(
             name: "NostrKit",
             dependencies: [
                 "CoreNostr",
+            ],
+            resources: [
+                // What the library does that an app has to account for:
+                // `EventCache` reads the dates and sizes of its own files.
+                .process("PrivacyInfo.xcprivacy"),
             ]),
         .testTarget(
             name: "NostrKitTests",

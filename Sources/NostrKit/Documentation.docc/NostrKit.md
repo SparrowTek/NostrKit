@@ -1,298 +1,205 @@
 # ``NostrKit``
 
-A comprehensive iOS/macOS SDK for building production-ready NOSTR applications with advanced networking, caching, and social features.
+Connect to relays, keep keys in the Keychain, and read and write Nostr from an app.
 
 ## Overview
 
-NostrKit is the premier iOS and macOS implementation of the NOSTR protocol, designed specifically for Apple platform developers. It provides everything you need to build world-class decentralized social applications with minimal effort and maximum performance.
+A Nostr app does two kinds of work. One is the protocol: events, keys, signatures, filters and the NIPs. That is CoreNostr, which NostrKit re-exports. The other is everything that touches the system, and that is NostrKit:
 
-This SDK handles all the complex aspects of NOSTR development:
-- WebSocket connection management with automatic reconnection
-- Multi-relay coordination and load balancing
-- Event caching and deduplication
-- Secure key storage with biometric authentication
-- Profile and social graph management
-- Lightning integration for zaps
-- And much more...
+- **Relays.** ``RelayPool-1nia6`` keeps WebSocket connections up, sends subscriptions again after a drop, answers authentication challenges, checks every event's signature, and delivers each event once however many relays send it.
+- **Keys.** ``SecureKeyStore`` keeps key pairs in the Keychain, behind Face ID or Touch ID if you ask for it.
+- **Signers and wallets.** ``RemoteSignerManager`` asks a signer app to sign (NIP-46), ``BunkerSigner`` is the signer's side of that, and ``WalletConnectManager`` pays and receives through a Lightning wallet (NIP-47).
+- **Profiles, content and social.** ``ProfileManager``, ``ContentManager`` and ``SocialManager`` read and write the kinds of event an app is made of: profiles and follow lists, notes, replies, reactions and articles, zaps and notifications.
+- **Storage.** ``EventCache`` keeps verified events in memory and on disk.
+- **SwiftUI.** ``NostrEventStream`` is a list of events that a view can show.
 
-### Why NostrKit?
+NostrKit needs iOS 18, macOS 15, Mac Catalyst 18, tvOS 18 or watchOS 11, and Swift 6.2.
 
-Building a NOSTR application involves many challenges:
-- Managing unreliable WebSocket connections
-- Coordinating between multiple relays
-- Handling duplicate events from different relays
-- Securely storing user keys
-- Implementing complex NIPs correctly
-- Optimizing for mobile battery and data usage
+> Important: Import `NostrKit`, and only `NostrKit`. CoreNostr still ships an older `RelayPool`, `RelayDiscovery` and `ConnectionState` of its own. In a file that imports both modules `RelayPool()` quietly makes CoreNostr's, and the three names stop compiling as types unless you write `NostrKit.RelayPool` and so on.
 
-NostrKit solves all these problems with a clean, Swift-native API that feels right at home on Apple platforms.
+### Adding NostrKit to a Project
 
-## Getting Started
-
-### Installation
-
-Add NostrKit to your Xcode project:
-
-1. In Xcode, select **File → Add Package Dependencies**
-2. Enter the repository URL: `https://github.com/SparrowTek/NostrKit.git`
-3. Select your desired version or branch
-4. Add NostrKit to your app target
-
-Or add it to your `Package.swift`:
+In Xcode, choose **File > Add Package Dependencies** and enter `https://github.com/SparrowTek/NostrKit.git`. In a package manifest:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/SparrowTek/NostrKit.git", from: "1.0.0")
+    .package(url: "https://github.com/SparrowTek/NostrKit.git", from: "6.0.0")
 ]
 ```
 
-### Your First NOSTR App
+### Reading
 
-Here's a complete example to get you started:
+Add relays to a pool, connect, and ask. A fetch returns what the relays have stored; a subscription stays open and delivers what arrives.
 
 ```swift
-import SwiftUI
 import NostrKit
-import CoreNostr
 
-@main
-struct MyNostrApp: App {
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
-    }
-}
+let pool = RelayPool()
+try await pool.addRelay(url: "wss://relay.damus.io")
+try await pool.addRelay(url: "wss://nos.lol")
+await pool.connectAll()
 
-struct ContentView: View {
-    @State private var relayPool = RelayPool()
-    @State private var events: [NostrEvent] = []
-    @State private var isConnected = false
-    
-    var body: some View {
-        NavigationStack {
-            List(events, id: \.id) { event in
-                VStack(alignment: .leading) {
-                    Text(event.content)
-                        .font(.body)
-                    Text(event.createdAt.formatted())
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("NOSTR Feed")
-            .toolbar {
-                ToolbarItem(placement: .status) {
-                    Label(
-                        isConnected ? "Connected" : "Disconnected",
-                        systemImage: isConnected ? "wifi" : "wifi.slash"
-                    )
-                }
-            }
-        }
-        .task {
-            await setupNostr()
-        }
-    }
-    
-    func setupNostr() async {
-        do {
-            // Connect to popular relays
-            try await relayPool.addRelay(url: "wss://relay.damus.io")
-            try await relayPool.addRelay(url: "wss://nos.lol")
-            try await relayPool.connectAll()
-            
-            isConnected = true
-            
-            // Subscribe to text notes
-            let subscription = try await relayPool.subscribe(
-                filters: [Filter(kinds: [.textNote], limit: 50)]
-            )
-            
-            // Process incoming events
-            for await event in subscription.events {
-                events.append(event)
-            }
-        } catch {
-            print("Error: \(error)")
-        }
-    }
+let stored = try await pool.fetchEvents(
+    matching: [Filter(kinds: [EventKind.textNote.rawValue], limit: 20)]
+)
+print("\(stored.count) notes")
+
+let live = try await pool.subscribe(
+    filters: [Filter(kinds: [EventKind.textNote.rawValue], since: Date())],
+    id: "live"
+)
+for await event in await live.events {
+    print(event.content)
 }
 ```
 
-## Core Concepts
+<doc:ManagingRelays> goes through roles, connection state, authentication and choosing relays.
 
-### The NOSTR Protocol
+### Writing
 
-NOSTR (Notes and Other Stuff Transmitted by Relays) is a simple, decentralized protocol for social media and other applications. Key concepts:
-
-- **Events**: The fundamental unit of data in NOSTR
-- **Relays**: Servers that store and forward events
-- **Keys**: Public/private key pairs that identify users
-- **Filters**: Queries to retrieve specific events
-- **NIPs**: NOSTR Implementation Possibilities (protocol extensions)
-
-### NostrKit Architecture
-
-NostrKit is organized into several layers:
-
-1. **Network Layer**: Manages WebSocket connections to relays
-2. **Protocol Layer**: Handles NOSTR protocol messages
-3. **Cache Layer**: Stores and retrieves events efficiently
-4. **Manager Layer**: Provides high-level APIs for common tasks
-5. **Security Layer**: Manages keys and encryption
-
-### Threading and Concurrency
-
-NostrKit is built with Swift concurrency in mind:
-
-- All async operations use Swift's async/await
-- Actors ensure thread safety
-- AsyncSequence for event streams
-- Structured concurrency for proper resource management
-
-## Essential Components
-
-### RelayPool
-
-The ``RelayPool`` is your main interface for interacting with NOSTR relays:
-
-```swift
-let pool = RelayPool(configuration: .default)
-
-// Add relays
-try await pool.addRelay(url: "wss://relay.example.com")
-
-// Publish events
-let event = try CoreNostr.createTextNote(keyPair: keyPair, content: "Hello!")
-let results = await pool.publish(event)
-
-// Subscribe to events
-let subscription = try await pool.subscribe(filters: [filter])
-for await event in subscription.events {
-    // Process events
-}
-```
-
-### SecureKeyStore
-
-The ``SecureKeyStore`` provides secure key management with iOS Keychain:
+Whatever writes takes a ``NostrSigner``. A signer can be a key from the Keychain or another app that holds the key, and the rest of your code does not need to know which.
 
 ```swift
 let keyStore = SecureKeyStore()
+try await keyStore.store(try KeyPair.generate(), for: "main", name: "Personal")
 
-// Store keys securely
-try await keyStore.store(keyPair, for: "main", permissions: .biometricRequired)
+let signer: any NostrSigner = KeyPairSigner(try await keyStore.retrieve(identity: "main"))
+let note = try await signer.sign(
+    UnsignedEvent(kind: EventKind.textNote.rawValue, content: "Hello, Nostr")
+)
 
-// Retrieve with authentication
-let keyPair = try await keyStore.retrieve(identity: "main")
+for result in await pool.publish(note) where !result.success {
+    print("\(result.relay) refused: \(result.message ?? "no reason given")")
+}
 ```
 
-### ProfileManager
+<doc:KeyManagement> is about where keys live, and <doc:GettingStartedWithRemoteSigning> about leaving them in a signer app.
 
-The ``ProfileManager`` handles user profiles and metadata:
+### In a View
 
 ```swift
-let profileManager = ProfileManager(relayPool: pool, eventCache: cache, keyStore: keyStore)
+import SwiftUI
 
-// Fetch profiles
-let profile = try await profileManager.fetchProfile(pubkey: pubkey)
+struct FeedView: View {
+    let pool: RelayPool
+    @State private var feed: NostrEventStream?
 
-// Update your profile, signing as the identity "main" in the key store.
-// Only the fields you name change.
-try await profileManager.updateProfile(
-    name: "Alice",
-    about: "iOS Developer",
-    using: "main"
-)
+    var body: some View {
+        List(feed?.events ?? [], id: \.id) { event in
+            Text(event.content)
+        }
+        .task {
+            let feed = feed ?? NostrEventStream(relayPool: pool)
+            self.feed = feed
+            await feed.subscribe(
+                to: Filter(kinds: [EventKind.textNote.rawValue], limit: 50),
+                id: "feed"
+            )
+        }
+    }
+}
 ```
+
+<doc:SwiftUIIntegration> has the rest: connection state, errors, writing from a view, and previews.
 
 ## Topics
 
 ### Essentials
-- <doc:GettingStarted>
-- <doc:BasicConcepts>
-- <doc:FirstNostrApp>
-- ``RelayPool``
-- ``SecureKeyStore``
-- ``EventCache``
 
-### Networking
 - <doc:ManagingRelays>
-- <doc:ConnectionResilience>
-- <doc:RelayDiscovery>
-- ``RelayService``
-- ``ResilientRelayService``
-- ``NetworkResilience``
+- <doc:KeyManagement>
+- <doc:SwiftUIIntegration>
+- <doc:PerformanceOptimization>
 
-### Events & Subscriptions
-- <doc:PublishingEvents>
-- <doc:SubscribingToEvents>
-- <doc:EventFiltering>
+### Relays
+
+- ``RelayPool-1nia6``
+- ``PoolSubscription``
+- ``RelayPoolDelegate``
+- ``RelayInformation``
+- ``RelayError``
+- ``RelayDiscovery-class``
+
+### One Relay at a Time
+
+- ``RelayService``
+- ``RelayServiceError``
+- ``ResilientRelayService``
+- ``RelayServiceProtocol``
+- ``ResilienceConfiguration``
+- ``ResilienceStatistics``
+- ``BackoffManager``
+- ``HeartbeatManager``
+- ``SubscriptionStateManager``
+- ``WebSocketStream``
+
+### Events and Subscriptions
+
 - ``SubscriptionManager``
 - ``QueryBuilder``
-- ``Filter``
+- ``RelativeTime``
+- ``EventCache``
 
-### User Profiles
-- <doc:ProfileManagement>
-- <doc:NIP05Verification>
-- <doc:ContactLists>
-- ``ProfileManager``
-- ``Profile``
+### SwiftUI
 
-### Content Creation
-- <doc:CreatingContent>
-- <doc:ThreadingReplies>
-- <doc:LongFormContent>
-- ``ContentManager``
-- ``NostrEvent``
+- ``NostrEventStream``
+- ``EventQueryBuilder``
 
-### Social Features
-- <doc:SocialInteractions>
-- <doc:LightningZaps>
-- <doc:Communities>
-- ``SocialManager``
-- ``ZapRequest``
+### Keys
 
-### Security
-- <doc:KeyManagement>
-- <doc:MessageEncryption>
-- <doc:BiometricAuth>
+- ``SecureKeyStore``
+- ``EnhancedSecureKeyStore``
+- ``KeyUsagePurpose``
 - ``EncryptionManager``
-- ``KeychainWrapper``
 
-### Advanced Topics
-- <doc:CustomNIPs>
-- <doc:PerformanceOptimization>
-- <doc:BackgroundProcessing>
-- <doc:MigrationGuide>
+### Remote Signing
 
-### SwiftUI Integration
-- <doc:SwiftUIIntegration>
-- <doc:ObservableModels>
-- <doc:RealtimeUpdates>
-- ``SwiftUIStreams``
+- <doc:GettingStartedWithRemoteSigning>
+- ``RemoteSignerManager``
+- ``BunkerSigner``
+- ``BunkerConfiguration``
+- ``BunkerClientSession``
+- ``BunkerSessionStore``
+- ``InMemoryBunkerSessionStore``
+- ``BunkerIssuedSecret``
+- ``BunkerApprovalRequest``
+- ``BunkerSignerEvent``
+- ``BunkerSignerError``
+- ``NIP46KeyProvider``
+- ``KeyPairKeyProvider``
+- ``NIP46EncryptionScheme``
 
-### Testing
-- <doc:TestingStrategies>
-- <doc:MockingRelays>
-- <doc:IntegrationTests>
+### Wallets and Payments
 
-## Platform Support
+- <doc:GettingStartedWithNWC>
+- <doc:HandlingPaymentErrors>
+- ``WalletConnectManager``
+- ``NWCEvent``
+- ``NWCPaymentNotification``
+- ``WalletSubscription``
+- ``LNURLTransport``
+- ``URLSessionLNURLTransport``
 
-NostrKit supports the following platforms:
+### Profiles, Content and Social
 
-- **iOS 17.0+**: Full support with all features
-- **macOS 14.0+**: Full support with Mac-specific optimizations
-- **iPadOS 17.0+**: Optimized for larger screens
-- **Mac Catalyst**: Supported with iOS compatibility
-- **tvOS 17.0+**: Limited support (no keychain)
-- **watchOS 10.0+**: Limited support (companion app mode)
-- **visionOS 1.0+**: Full support with spatial computing features
+- ``ProfileManager``
+- ``ContentManager``
+- ``SocialManager``
 
-## See Also
+### Errors
 
-- ``CoreNostr``: The protocol implementation layer
-- [NOSTR Protocol Specification](https://github.com/nostr-protocol/nostr)
-- [NIP Repository](https://github.com/nostr-protocol/nips)
-- [NostrKit GitHub](https://github.com/SparrowTek/NostrKit)
+- ``NostrKitError``
+- ``ContextualError``
+- ``ErrorContext``
+- ``ErrorReporter``
+- ``ConsoleErrorReporter``
+
+### Logging
+
+- ``NostrKitLogger``
+- ``LoggingConfiguration``
+- ``LogCategory``
+- ``LogMetadata``
+- ``LogHandler``
+- ``FileLogHandler``
+- ``AnalyticsLogHandler``

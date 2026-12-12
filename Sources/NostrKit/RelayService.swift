@@ -98,35 +98,43 @@ public enum RelayServiceError: Error, Sendable {
     case notConnected
 }
 
-/// Service for managing a WebSocket connection to a single NOSTR relay.
+/// One WebSocket connection to one relay.
 ///
-/// RelayService provides functionality to connect to a NOSTR relay,
-/// send and receive messages, and handle authentication (NIP-42).
+/// `RelayService` dials a relay, sends it events and requests, hands over
+/// what it sends back on ``messages``, and answers its authentication
+/// challenge (NIP-42). An event whose id or signature is wrong is discarded
+/// before anyone sees it.
+///
+/// It does not dial again when the connection is lost: `RelayPool` does
+/// that for many relays, ``ResilientRelayService`` for one. A connection
+/// that has gone quiet is found out all the same. A ping goes out every 25
+/// seconds, and a relay that does not answer it is hung up on, which ends
+/// ``messages``.
 ///
 /// ## Example Usage
 /// ```swift
 /// let relay = RelayService(url: "wss://relay.damus.io")
-/// 
-/// // Set up authentication if needed
+///
+/// // Answer the relay's challenge, if it sends one
 /// await relay.setAuthenticator { challenge in
 ///     try CoreNostr.authenticate(challenge: challenge, keyPair: keyPair)
 /// }
-/// 
-/// // Connect to relay
+///
 /// try await relay.connect()
-/// 
-/// // Send an event
-/// let event = try CoreNostr.createTextNote(content: "Hello!", keyPair: keyPair)
-/// try await relay.publishEvent(event)
-/// 
-/// // Subscribe to events
-/// try await relay.subscribe(id: "sub1", filters: [Filter(kinds: [.textNote])])
-/// 
-/// // Listen for messages
-/// for await message in relay.messages {
+///
+/// // One stream per connection: it ends when the connection does
+/// let messages = await relay.messages
+///
+/// let note = try CoreNostr.createTextNote(keyPair: keyPair, content: "Hello!")
+/// try await relay.publishEvent(note)
+/// try await relay.subscribe(id: "notes", filters: [Filter(kinds: [1], limit: 20)])
+///
+/// for await message in messages {
 ///     switch message {
-///     case .event(let subId, let event):
-///         print("Received event on subscription \(subId)")
+///     case .event(let subscriptionID, let event):
+///         print("\(subscriptionID): \(event.content)")
+///     case .ok(let eventID, let accepted, let reason):
+///         print("\(eventID) accepted: \(accepted) \(reason ?? "")")
 ///     default:
 ///         break
 ///     }
@@ -229,6 +237,13 @@ public actor RelayService {
     /// ``connect()`` starts a new one. Re-read this property after
     /// reconnecting; the prior stream is finished and no new values will
     /// arrive on it.
+    ///
+    /// Nothing is lost on the way to a reader that is merely slow. The
+    /// stream buffers `bufferSize` messages; when those are unread, reading
+    /// from the socket waits, which slows the relay down the way a full
+    /// socket does. Only if no room is made for several seconds are messages
+    /// dropped — the stream is then taken to be one nobody reads, and the
+    /// connection is kept alive without it.
     public var messages: AsyncStream<RelayMessage> {
         _messages
     }
@@ -242,6 +257,21 @@ public actor RelayService {
     private var droppedMessageCount: Int = 0
     private var totalMessagesReceived: Int = 0
 
+    /// How long a message waits for room in a full buffer before it is given
+    /// up on — see ``deliver(_:from:)``.
+    private var deliveryPatience: Duration = .seconds(5)
+
+    /// Set when a message ran out of patience: whoever was to read
+    /// ``messages`` is not reading. Until one gets through again, no message
+    /// is waited for.
+    private var isReaderAbsent = false
+
+    /// Changes how long a message waits for room in a full buffer. For
+    /// tests, which would otherwise wait out the whole of it.
+    func setDeliveryPatience(_ patience: Duration) {
+        deliveryPatience = patience
+    }
+
     /// How many events this relay has sent that were not authentic, and were
     /// discarded for it. Always zero when ``verifiesEvents`` is off.
     ///
@@ -250,6 +280,9 @@ public actor RelayService {
     public private(set) var rejectedEventCount: Int = 0
 
     /// Returns statistics about the relay connection
+    ///
+    /// `dropped` counts messages that were decoded and never delivered,
+    /// because ``messages`` was not being read: see ``messages``.
     public var statistics: (received: Int, dropped: Int) {
         (totalMessagesReceived, droppedMessageCount)
     }
@@ -290,7 +323,10 @@ public actor RelayService {
     private static func makeMessageStream(
         bufferSize: Int
     ) -> (stream: AsyncStream<RelayMessage>, continuation: AsyncStream<RelayMessage>.Continuation) {
-        AsyncStream.makeStream(of: RelayMessage.self, bufferingPolicy: .bufferingNewest(bufferSize))
+        // Oldest first is kept, so that a message there is no room for is
+        // handed back by `yield` and can be offered again: see
+        // `deliver(_:from:)`.
+        AsyncStream.makeStream(of: RelayMessage.self, bufferingPolicy: .bufferingOldest(max(bufferSize, 1)))
     }
     
     // MARK: - Connection Management
@@ -622,11 +658,7 @@ public actor RelayService {
                 resolveAuthentication(eventId: eventId, accepted: accepted, reason: reason)
             }
 
-            // Yield to stream - AsyncStream with bufferingNewest will drop old messages if buffer is full
-            let result = messageContinuation?.yield(relayMessage)
-            if case .dropped = result {
-                droppedMessageCount += 1
-            }
+            await deliver(relayMessage, from: socket)
 
             // Answered last: the authenticator can suspend for a while (it may
             // reach into the user's key store), and nothing after it should
@@ -640,6 +672,48 @@ public actor RelayService {
 
         @unknown default:
             relayLogger.debug("Received unknown message type from \(url)")
+        }
+    }
+
+    /// Hands a message to whoever reads ``messages``, waiting for room if
+    /// the buffer between is full.
+    ///
+    /// A relay's messages are not things to throw away: an `OK` or an `EOSE`
+    /// that went missing leaves a publish or a fetch waiting out its
+    /// timeout, and a dropped event is simply not there. So when the reader
+    /// is behind, this waits for it. Nothing more is read from the socket in
+    /// the meantime, and a relay that sends faster than it is read from is
+    /// held back by the socket filling up.
+    ///
+    /// The wait has an end. A reader that makes no room for
+    /// ``deliveryPatience`` is taken not to be reading at all, and from then
+    /// on what does not fit is dropped at once, and counted, until a message
+    /// gets through again: the connection must not stop answering `AUTH`
+    /// challenges because a stream is left unread.
+    private func deliver(_ message: RelayMessage, from socket: SocketStream) async {
+        var undelivered = message
+        var pause = Duration.milliseconds(1)
+        let deadline = ContinuousClock.now + deliveryPatience
+
+        while stream === socket, let continuation = messageContinuation {
+            switch continuation.yield(undelivered) {
+            case .dropped(let returned):
+                undelivered = returned
+                guard !isReaderAbsent, ContinuousClock.now < deadline, !Task.isCancelled else {
+                    if !isReaderAbsent {
+                        isReaderAbsent = true
+                        relayLogger.warning("Messages from \(url) are not being read; dropping them until they are")
+                    }
+                    droppedMessageCount += 1
+                    return
+                }
+                try? await Task.sleep(for: pause)
+                pause = min(pause * 2, .milliseconds(32))
+            default:
+                // Taken, or the stream has ended and there is no one to take it.
+                isReaderAbsent = false
+                return
+            }
         }
     }
 

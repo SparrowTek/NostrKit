@@ -3,50 +3,76 @@ import CoreNostr
 
 /// Manages social features in NOSTR including zaps, communities, and notifications.
 ///
-/// SocialManager provides comprehensive social interaction features including:
+/// SocialManager provides social interaction features including:
 /// - Lightning Zaps (NIP-57)
-/// - Communities/Groups (NIP-29/NIP-72)
-/// - Notifications for mentions (NIP-27)
+/// - Moderated communities (NIP-72)
+/// - Notifications: mentions, replies, reactions, reposts, zaps and follows
 /// - User status updates (NIP-38)
+///
+/// Everything that signs comes in two forms. One takes a ``NostrSigner``,
+/// and works the same whether the key is held by the app
+/// (``KeyPairSigner``) or by a signer somewhere else (NIP-46). The other
+/// takes the name of an identity in the manager's ``SecureKeyStore``.
 ///
 /// ## Example
 /// ```swift
-/// let socialManager = SocialManager(relayPool: relayPool, profileManager: profileManager)
-/// 
-/// // Send a zap
-/// let zapRequest = try await socialManager.createZapRequest(
+/// let socialManager = SocialManager(
+///     relayPool: relayPool,
+///     profileManager: profileManager,
+///     eventCache: eventCache
+/// )
+///
+/// // Zap: have the request signed, ask for the invoice it is paid with,
+/// // and hand the invoice to a wallet
+/// let request = try await socialManager.createZapRequest(
 ///     to: recipientPubkey,
-///     amount: 1000,
+///     amount: 21_000, // millisats
 ///     comment: "Great post!",
-///     using: "main"
+///     signer: signer
 /// )
-/// 
+/// let invoice = try await socialManager.fetchZapInvoice(for: request)
+/// try await wallet.payInvoice(invoice.string)
+///
 /// // Join a community
-/// try await socialManager.joinCommunity(
-///     communityId,
-///     using: "main"
-/// )
-/// 
+/// try await socialManager.joinCommunity("34550:\(owner):swift", signer: signer)
+///
 /// // Check notifications
 /// let notifications = try await socialManager.fetchNotifications(
-///     for: "main",
+///     pubkey: try await signer.publicKey(),
 ///     since: lastChecked
 /// )
 /// ```
 public actor SocialManager {
-    
+
     // MARK: - Types
-    
-    /// Lightning Zap request (NIP-57)
+
+    /// A zap request (NIP-57): signed, and ready to be sent to the
+    /// recipient's Lightning service with ``fetchZapInvoice(for:)``.
+    ///
+    /// A zap request is never published to relays. It travels to the
+    /// Lightning service, which publishes a receipt carrying it once the
+    /// invoice is paid.
     public struct ZapRequest: Sendable {
         public let id: EventID
         public let recipient: PublicKey
         public let amount: Int64 // millisatoshis
         public let comment: String?
+
+        /// The relays the request asks the receipt to be published on.
         public let relays: [String]
+
+        /// The signed request (kind 9734).
         public let event: NostrEvent
+
+        /// The recipient's LNURL in its bech32 form (`lnurl1…`), as the
+        /// request's `lnurl` tag names it.
         public let lnurl: String
-        
+
+        /// The recipient's Lightning service as it described itself when the
+        /// request was made: where the invoice is asked for, and the key the
+        /// receipt will be signed with.
+        public let service: LNURLPayInfo
+
         public init(
             id: EventID,
             recipient: PublicKey,
@@ -54,7 +80,8 @@ public actor SocialManager {
             comment: String? = nil,
             relays: [String],
             event: NostrEvent,
-            lnurl: String
+            lnurl: String,
+            service: LNURLPayInfo
         ) {
             self.id = id
             self.recipient = recipient
@@ -63,139 +90,165 @@ public actor SocialManager {
             self.relays = relays
             self.event = event
             self.lnurl = lnurl
+            self.service = service
         }
     }
-    
-    /// Zap receipt
-    public struct ZapReceipt: Sendable {
-        public let id: EventID
-        public let zapRequest: ZapRequest
-        public let preimage: String?
-        public let bolt11: String
-        public let paidAt: Date
-        
-        public init(
-            id: EventID,
-            zapRequest: ZapRequest,
-            preimage: String? = nil,
-            bolt11: String,
-            paidAt: Date
-        ) {
-            self.id = id
-            self.zapRequest = zapRequest
-            self.preimage = preimage
-            self.bolt11 = bolt11
-            self.paidAt = paidAt
-        }
-        
-        /// Creates a zap receipt from an event
-        public init?(from event: NostrEvent) {
-            guard event.kind == 9735 else { return nil }
-            
-            // Extract zap request from tags
-            guard let descriptionTag = event.tags.first(where: { $0.count >= 2 && $0[0] == "description" }),
-                  let zapRequestJson = descriptionTag[1].data(using: .utf8),
-                  let zapRequestEvent = try? JSONDecoder().decode(NostrEvent.self, from: zapRequestJson),
-                  zapRequestEvent.kind == 9734 else {
-                return nil
+
+    /// Why a payment cannot be made as a zap.
+    public enum ZapError: Error, LocalizedError, Sendable, Equatable {
+        /// The recipient's profile names no Lightning address (`lud16`) and
+        /// no LNURL (`lud06`) that can be used.
+        case noLightningAddress
+
+        /// The recipient's Lightning service does not issue zap receipts. A
+        /// payment through it would arrive, and would not be a zap.
+        case zapsNotSupported
+
+        public var errorDescription: String? {
+            switch self {
+            case .noLightningAddress:
+                "This account has no Lightning address to zap."
+            case .zapsNotSupported:
+                "This account's Lightning service does not support zaps."
             }
-            
-            // Extract bolt11 invoice
-            guard let bolt11Tag = event.tags.first(where: { $0.count >= 2 && $0[0] == "bolt11" }) else {
-                return nil
-            }
-            
-            self.id = event.id
-            self.bolt11 = bolt11Tag[1]
-            self.paidAt = Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-            
-            // Extract preimage if available
-            self.preimage = event.tags.first(where: { $0.count >= 2 && $0[0] == "preimage" })?[1]
-            
-            // Parse zap request details
-            let recipient = zapRequestEvent.tags.first(where: { $0.count >= 2 && $0[0] == "p" })?[1] ?? ""
-            let amount = zapRequestEvent.tags.first(where: { $0.count >= 2 && $0[0] == "amount" }).flatMap { Int64($0[1]) } ?? 0
-            let relays = zapRequestEvent.tags.first(where: { $0.count >= 2 && $0[0] == "relays" })?.dropFirst().map { String($0) } ?? []
-            
-            self.zapRequest = ZapRequest(
-                id: zapRequestEvent.id,
-                recipient: recipient,
-                amount: amount,
-                comment: zapRequestEvent.content.isEmpty ? nil : zapRequestEvent.content,
-                relays: Array(relays),
-                event: zapRequestEvent,
-                lnurl: "" // Would need to be extracted from recipient's profile
-            )
         }
     }
-    
-    /// Community/Group (NIP-29/NIP-72)
+
+    /// A moderated community (NIP-72)
     public struct Community: Sendable {
+        /// The community's address: `34550:<author>:<identifier>`.
+        ///
+        /// The address is what tells one community from another — anyone can
+        /// define a community under an identifier that is already in use —
+        /// and what posts, approvals and lists of communities name a
+        /// community by.
         public let id: String
+
+        /// Who defined the community, and says who moderates it.
+        public let author: PublicKey
+
+        /// The definition's `d` tag.
+        public let identifier: String
+
+        /// The community's name; its identifier if the definition gives no
+        /// other.
         public let name: String
         public let description: String?
         public let picture: String?
+
+        /// The moderators the definition names. Their approvals (kind 4550)
+        /// are what make a post part of the community. The author is among
+        /// them only if the definition says so.
         public let moderators: Set<PublicKey>
-        public let rules: [String]
+
+        /// The relays the definition names, in its order.
+        public let relays: [Relay]
+
+        /// When this version of the definition was published.
         public let createdAt: Date
-        public let relay: String?
-        
+
+        /// A relay a community definition names, and what for.
+        public struct Relay: Sendable, Hashable {
+            public let url: String
+
+            /// What the definition says the relay is for — `author`,
+            /// `requests` or `approvals` — or `nil` if it says nothing, in
+            /// which case the relay is for both posts and approvals.
+            public let purpose: String?
+
+            public init(url: String, purpose: String? = nil) {
+                self.url = url
+                self.purpose = purpose
+            }
+        }
+
+        /// The relay the community asks for posts to be sent to: the one its
+        /// definition marks `requests`, or else one it names without saying
+        /// what for.
+        public var relay: String? {
+            (relays.first { $0.purpose == "requests" } ?? relays.first { $0.purpose == nil })?.url
+        }
+
         public init(
-            id: String,
-            name: String,
+            author: PublicKey,
+            identifier: String,
+            name: String? = nil,
             description: String? = nil,
             picture: String? = nil,
             moderators: Set<PublicKey> = [],
-            rules: [String] = [],
-            createdAt: Date = Date(),
-            relay: String? = nil
+            relays: [Relay] = [],
+            createdAt: Date = Date()
         ) {
-            self.id = id
-            self.name = name
+            self.id = Self.address(author: author, identifier: identifier)
+            self.author = author.lowercased()
+            self.identifier = identifier
+            self.name = name ?? identifier
             self.description = description
             self.picture = picture
             self.moderators = moderators
-            self.rules = rules
+            self.relays = relays
             self.createdAt = createdAt
-            self.relay = relay
         }
-        
+
         /// Creates a community from a community definition event
+        ///
+        /// The event is read as it is: whether its signature holds is for
+        /// whoever fetched it to have checked.
         public init?(from event: NostrEvent) {
-            guard event.kind == 34550 else { return nil }
-            
-            // Extract d-tag for community ID
-            guard let dTag = event.tags.first(where: { $0.count >= 2 && $0[0] == "d" }) else {
-                return nil
+            guard event.kind == Self.kind, let identifier = event.identifier else { return nil }
+
+            func value(of name: String) -> String? {
+                event.tags.first { $0.count >= 2 && $0[0] == name && !$0[1].isEmpty }?[1]
             }
-            
-            self.id = dTag[1]
-            self.createdAt = Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-            
-            // Parse JSON metadata
-            if let data = event.content.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                self.name = json["name"] as? String ?? ""
-                self.description = json["description"] as? String
-                self.picture = json["picture"] as? String
-                self.rules = json["rules"] as? [String] ?? []
-            } else {
-                self.name = ""
-                self.description = nil
-                self.picture = nil
-                self.rules = []
+
+            self.init(
+                author: event.pubkey,
+                identifier: identifier,
+                name: value(of: "name"),
+                description: value(of: "description"),
+                picture: value(of: "image"),
+                // ["p", <pubkey>, <relay, or nothing>, "moderator"]. Some
+                // clients leave the relay out altogether.
+                moderators: Set(event.tags.compactMap { tag in
+                    guard tag.count >= 3, tag[0] == "p", tag.dropFirst(2).contains("moderator"),
+                          Validation.isValidPublicKey(tag[1]) else {
+                        return nil
+                    }
+                    return tag[1].lowercased()
+                }),
+                relays: event.tags.compactMap { tag in
+                    guard tag.count >= 2, tag[0] == "relay", Validation.isValidRelayURL(tag[1]) else { return nil }
+                    return Relay(url: tag[1], purpose: tag.count > 2 && !tag[2].isEmpty ? tag[2] : nil)
+                },
+                createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
+            )
+        }
+
+        /// The kind of a community definition.
+        static let kind = 34550
+
+        /// The address of the community `author` defined as `identifier`.
+        static func address(author: PublicKey, identifier: String) -> String {
+            "\(kind):\(author.lowercased()):\(identifier)"
+        }
+
+        /// Takes a community's address apart.
+        ///
+        /// - Throws: `NostrError.validationError` for anything that is not
+        ///   `34550:<public key>:<identifier>` — the bare identifier of a
+        ///   community included: it does not say whose community is meant.
+        static func parts(ofAddress address: String) throws -> (author: PublicKey, identifier: String) {
+            let parts = address.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3, parts[0] == String(kind), Validation.isValidPublicKey(String(parts[1])) else {
+                throw NostrError.validationError(
+                    field: "community",
+                    reason: "A community is named by its address: \(kind):<author>:<identifier>"
+                )
             }
-            
-            // Extract moderators from tags
-            self.moderators = Set(event.tags.compactMap { tag in
-                tag.count >= 3 && tag[0] == "p" && tag[2] == "moderator" ? tag[1] : nil
-            })
-            
-            // Extract relay hint
-            self.relay = event.tags.first(where: { $0.count >= 2 && $0[0] == "relay" })?[1]
+            return (parts[1].lowercased(), String(parts[2]))
         }
     }
-    
+
     /// Notification types
     public enum NotificationType: String, CaseIterable, Sendable {
         case mention = "mention"
@@ -207,7 +260,7 @@ public actor SocialManager {
         case unfollow = "unfollow"
         case dm = "dm"
     }
-    
+
     /// Notification
     public struct Notification: Sendable {
         public let id: String
@@ -217,7 +270,7 @@ public actor SocialManager {
         public let actor: PublicKey
         public let createdAt: Date
         public let isRead: Bool
-        
+
         public init(
             id: String,
             type: NotificationType,
@@ -236,7 +289,7 @@ public actor SocialManager {
             self.isRead = isRead
         }
     }
-    
+
     /// User status (NIP-38)
     public struct UserStatus: Sendable {
         public let pubkey: PublicKey
@@ -245,7 +298,12 @@ public actor SocialManager {
         public let linkUrl: String?
         public let expiresAt: Date?
         public let createdAt: Date
-        
+
+        /// The kind of a status: the `d` tag of its event.
+        ///
+        /// NIP-38 defines `general` and `music` and leaves every other name
+        /// free. The rest of these are this library's own; a status of a
+        /// type that is not listed here is not read.
         public enum StatusType: String, CaseIterable, Sendable {
             case general = "general"
             case music = "music"
@@ -256,7 +314,7 @@ public actor SocialManager {
             case eating = "eating"
             case custom = "custom"
         }
-        
+
         public init(
             pubkey: PublicKey,
             status: StatusType,
@@ -272,36 +330,136 @@ public actor SocialManager {
             self.expiresAt = expiresAt
             self.createdAt = createdAt
         }
+
+        /// Whether the status has run out: a song that has finished, a
+        /// meeting that is over.
+        public func isExpired(at date: Date = Date()) -> Bool {
+            expiresAt.map { $0 <= date } ?? false
+        }
+
+        /// The kind of a status event.
+        static let kind = 30315
     }
-    
+
     // MARK: - Properties
-    
+
     private let relayPool: RelayPool
     private let profileManager: ProfileManager
     private let eventCache: EventCache
     private let keyStore: SecureKeyStore?
-    private var notificationCache: [PublicKey: [Notification]] = [:]
-    private var zapCache: [EventID: [ZapReceipt]] = [:]
-    private var communityCache: [String: Community] = [:]
-    private var statusCache: [PublicKey: UserStatus] = [:]
-    
+    private let lnurlTransport: any LNURLTransport
+
+    /// What Lightning services said about themselves, by the address they
+    /// were asked at. A service changes its limits now and then, and its
+    /// key hardly ever.
+    private var serviceCache = ExpiringCache<URL, LNURLPayInfo>(lifetime: .seconds(600), capacity: 500)
+
+    /// The zaps of what was asked about. They keep arriving, so not for
+    /// long.
+    private var zapCache = ExpiringCache<ZapQuery, [Zap]>(lifetime: .seconds(60), capacity: 500)
+
+    private var communityCache = ExpiringCache<String, Community>(lifetime: .seconds(600), capacity: 200)
+
+    private var statusCache = ExpiringCache<PublicKey, [UserStatus.StatusType: UserStatus]>(
+        lifetime: .seconds(120),
+        capacity: 1_000
+    )
+
+    /// The statuses this manager published, which a relay may not serve yet
+    /// when it is next asked.
+    private var publishedStatuses = ExpiringCache<StatusKey, NostrEvent>(lifetime: .seconds(3_600), capacity: 100)
+
+    /// The notifications that were marked as read. Kept in memory, and so
+    /// for as long as the manager lives.
+    private var readNotifications = ExpiringCache<String, Bool>(lifetime: .seconds(30 * 86_400), capacity: 10_000)
+
+    private struct ZapQuery: Hashable, Sendable {
+        let eventID: EventID?
+        let recipient: PublicKey?
+    }
+
+    private struct StatusKey: Hashable, Sendable {
+        let author: PublicKey
+        let type: UserStatus.StatusType
+    }
+
     // MARK: - Initialization
-    
+
+    /// Creates a social manager.
+    ///
+    /// - Parameters:
+    ///   - relayPool: The relays to read from and publish to
+    ///   - profileManager: Where profiles are looked up — a zap goes to the
+    ///     Lightning address in the recipient's profile — and who keeps the
+    ///     list of communities an account has joined
+    ///   - eventCache: The app's event cache
+    ///   - keyStore: Where the keys of the identities named in the `using:`
+    ///     variants of the signing methods are kept. Not needed by an app
+    ///     that signs with a ``NostrSigner``.
+    ///   - lnurlTransport: How Lightning services are asked
     public init(
         relayPool: RelayPool,
         profileManager: ProfileManager,
         eventCache: EventCache,
-        keyStore: SecureKeyStore? = nil
+        keyStore: SecureKeyStore? = nil,
+        lnurlTransport: any LNURLTransport = URLSessionLNURLTransport()
     ) {
         self.relayPool = relayPool
         self.profileManager = profileManager
         self.eventCache = eventCache
         self.keyStore = keyStore
+        self.lnurlTransport = lnurlTransport
     }
-    
+
     // MARK: - Lightning Zaps (NIP-57)
-    
+
     /// Creates a zap request
+    ///
+    /// The recipient's Lightning service is asked about itself first: a
+    /// request is only made if the service issues zap receipts and takes the
+    /// amount. The request is signed and returned, not published; send it to
+    /// the service with ``fetchZapInvoice(for:)`` to get the invoice that
+    /// pays it.
+    ///
+    /// To zap an event that is at hand, ``createZapRequest(for:to:amount:comment:signer:)``
+    /// names it more fully.
+    ///
+    /// - Parameters:
+    ///   - recipient: The recipient's public key
+    ///   - amount: Amount in millisatoshis
+    ///   - comment: Optional comment
+    ///   - eventId: Optional event to zap
+    ///   - signer: Who signs the request
+    /// - Returns: The zap request
+    /// - Throws: ``ZapError`` if the recipient cannot be zapped; `LNURLError`
+    ///   if the Lightning service refuses, answers with something else than
+    ///   LNURL-pay describes, or does not take the amount;
+    ///   `NostrError.validationError` if the pool is connected to no relay
+    ///   a receipt could be sent to; ``SignerError`` if the signer returns
+    ///   something other than the request it was asked to sign; whatever
+    ///   the signer throws.
+    public func createZapRequest(
+        to recipient: PublicKey,
+        amount: Int64,
+        comment: String? = nil,
+        eventId: EventID? = nil,
+        signer: any NostrSigner
+    ) async throws -> ZapRequest {
+        try await zapRequest(
+            to: recipient,
+            amount: amount,
+            comment: comment,
+            eventID: eventId,
+            coordinate: nil,
+            eventKind: nil,
+            signer: signer
+        )
+    }
+
+    /// Creates a zap request with an identity in the key store. The same as
+    /// ``createZapRequest(to:amount:comment:eventId:signer:)``, signed with
+    /// the identity's key.
+    ///
     /// - Parameters:
     ///   - recipient: The recipient's public key
     ///   - amount: Amount in millisatoshis
@@ -316,116 +474,178 @@ public actor SocialManager {
         eventId: EventID? = nil,
         using identity: String
     ) async throws -> ZapRequest {
-        guard let keyStore = keyStore else {
-            throw NostrError.configurationError(message: "KeyStore required for zaps")
-        }
-        
-        let keyPair = try await keyStore.retrieve(identity: identity)
-        
-        // Fetch recipient's profile to get LNURL
-        let profile = try await profileManager.fetchProfile(pubkey: recipient)
-        
-        // Get LNURL from profile
-        let lnurl: String
-        if let lud16 = profile.lud16 {
-            // Lightning address
-            lnurl = try await fetchLNURLFromAddress(lud16)
-        } else if let lud06 = profile.lud06 {
-            // Direct LNURL
-            lnurl = lud06
-        } else {
-            throw NostrError.validationError(
-                field: "lnurl",
-                reason: "Recipient has no Lightning address"
-            )
-        }
-        
-        // Build zap request tags
-        var tags: [[String]] = []
-        
-        // Recipient
-        tags.append(["p", recipient])
-        
-        // Amount
-        tags.append(["amount", String(amount)])
-        
-        // Event reference if zapping an event
-        if let eventId = eventId {
-            tags.append(["e", eventId])
-        }
-        
-        // Relays
-        let relays = await relayPool.connectedRelays.map { $0.url }
-        tags.append(["relays"] + relays)
-        
-        // Lnurl
-        tags.append(["lnurl", lnurl])
-        
-        // Create zap request event (kind 9734)
-        var event = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: 9734,
-            tags: tags,
-            content: comment ?? ""
-        )
-        
-        event = try keyPair.signEvent(event)
-        
-        return ZapRequest(
-            id: event.id,
-            recipient: recipient,
+        try await createZapRequest(
+            to: recipient,
             amount: amount,
             comment: comment,
-            relays: relays,
-            event: event,
-            lnurl: lnurl
+            eventId: eventId,
+            signer: try await signer(forStoredIdentity: identity)
         )
     }
-    
-    /// Fetches zap receipts for an event or user
+
+    /// Creates a zap request for an event
+    ///
+    /// The request names the event, its kind and — for an addressable event
+    /// such as an article — its address, which goes on naming it after it is
+    /// edited.
+    ///
+    /// - Parameters:
+    ///   - event: The event to zap
+    ///   - recipient: Who is paid. Left out, the event's author. An event
+    ///     can name its own receivers (`NostrEvent.zapSplits`); each of
+    ///     them is zapped with a request of their own.
+    ///   - amount: Amount in millisatoshis
+    ///   - comment: Optional comment
+    ///   - signer: Who signs the request
+    /// - Returns: The zap request
+    /// - Throws: As ``createZapRequest(to:amount:comment:eventId:signer:)``
+    public func createZapRequest(
+        for event: NostrEvent,
+        to recipient: PublicKey? = nil,
+        amount: Int64,
+        comment: String? = nil,
+        signer: any NostrSigner
+    ) async throws -> ZapRequest {
+        try await zapRequest(
+            to: recipient ?? event.pubkey,
+            amount: amount,
+            comment: comment,
+            eventID: event.id,
+            coordinate: event.isAddressable ? event.coordinate : nil,
+            eventKind: event.kind,
+            signer: signer
+        )
+    }
+
+    /// Creates a zap request for an event with an identity in the key store.
+    /// The same as ``createZapRequest(for:to:amount:comment:signer:)``,
+    /// signed with the identity's key.
+    ///
+    /// - Parameters:
+    ///   - event: The event to zap
+    ///   - recipient: Who is paid. Left out, the event's author.
+    ///   - amount: Amount in millisatoshis
+    ///   - comment: Optional comment
+    ///   - identity: Identity to use for signing
+    /// - Returns: The zap request
+    public func createZapRequest(
+        for event: NostrEvent,
+        to recipient: PublicKey? = nil,
+        amount: Int64,
+        comment: String? = nil,
+        using identity: String
+    ) async throws -> ZapRequest {
+        try await createZapRequest(
+            for: event,
+            to: recipient,
+            amount: amount,
+            comment: comment,
+            signer: try await signer(forStoredIdentity: identity)
+        )
+    }
+
+    /// Asks the recipient's Lightning service for the invoice that pays a
+    /// zap request.
+    ///
+    /// The invoice is returned only if it is for the amount of the request:
+    /// a service — or anything between it and the app — could answer with an
+    /// invoice for more. Paying it is a wallet's part, for instance
+    /// ``WalletConnectManager/payInvoice(_:amount:metadata:)`` with the
+    /// invoice's `string`. The service publishes the receipt once it has
+    /// been paid.
+    ///
+    /// - Parameter request: A request from one of the `createZapRequest`
+    ///   methods
+    /// - Returns: The invoice to pay
+    /// - Throws: `LNURLError` if the service refuses, answers with something
+    ///   that is not an invoice, or with an invoice for another amount;
+    ///   what the transport throws if the service cannot be asked.
+    public func fetchZapInvoice(for request: ZapRequest) async throws -> Bolt11Invoice {
+        let address = try request.service.invoiceRequestURL(
+            amountMillisats: request.amount,
+            zapRequest: request.event,
+            lnurl: request.lnurl
+        )
+        let answer = try await lnurlTransport.data(from: address)
+        return try LNURLPayInvoice.decode(from: answer, expectingMillisats: request.amount).invoice
+    }
+
+    /// Fetches the zaps an event or a user received
+    ///
+    /// A zap receipt is a claim by whoever published it, and anyone can
+    /// publish one. A zap is returned only if its receipt holds up as NIP-57
+    /// has it (Appendix F): it was issued by the recipient's own Lightning
+    /// service — which is asked which key it signs receipts with — for a
+    /// signed zap request, and with an invoice made for that request and for
+    /// the amount it asks. The amount of a zap is the amount of its invoice.
+    ///
+    /// For an event, the recipients that count are its author and the
+    /// receivers the event names itself (`NostrEvent.zapSplits`).
+    ///
     /// - Parameters:
     ///   - eventId: Optional event ID to get zaps for
-    ///   - pubkey: Optional pubkey to get zaps for
+    ///   - pubkey: Optional pubkey to get zaps for. With an event as well,
+    ///     only what this account received for the event.
     ///   - since: Optional start date
-    /// - Returns: Array of zap receipts
-    public func fetchZapReceipts(
+    /// - Returns: The zaps, newest first
+    /// - Throws: `NostrError.validationError` if neither an event nor an
+    ///   account is named; `NostrError.notFound` if the event cannot be
+    ///   found; what the transport throws if a recipient's Lightning service
+    ///   cannot be asked — without its key a receipt cannot be told from a
+    ///   forgery.
+    public func fetchZaps(
         for eventId: EventID? = nil,
         pubkey: PublicKey? = nil,
         since: Date? = nil
-    ) async throws -> [ZapReceipt] {
-        // Check cache for event zaps
-        if let eventId = eventId, let cached = zapCache[eventId] {
+    ) async throws -> [Zap] {
+        let eventId = eventId?.lowercased()
+        let pubkey = pubkey?.lowercased()
+
+        // Check cache
+        let query = ZapQuery(eventID: eventId, recipient: pubkey)
+        if since == nil, let cached = zapCache[query] {
             return cached
         }
-        
-        // Build filter
-        let filter = Filter(
-            kinds: [9735], // Zap receipts
-            since: since,
-            e: eventId.map { [$0] },
-            p: pubkey.map { [$0] }
-        )
-        
+
+        // Who a receipt can say was paid. Receipts are looked into only for
+        // these: anyone can publish a receipt that names anyone.
+        var recipients: Set<PublicKey>
+        if let eventId {
+            guard let event = try await fetchEvent(eventId) else {
+                throw NostrError.notFound(resource: "Event \(eventId)")
+            }
+            recipients = Set(([event.pubkey] + event.zapSplits.map(\.pubkey)).map { $0.lowercased() })
+            if let pubkey {
+                recipients.formIntersection([pubkey])
+            }
+        } else if let pubkey {
+            recipients = [pubkey]
+        } else {
+            throw NostrError.validationError(
+                field: "zaps",
+                reason: "Name the event or the account whose zaps are wanted"
+            )
+        }
+        guard !recipients.isEmpty else { return [] }
+
         // Subscribe to get zap receipts
-        let events = try await relayPool.fetchEvents(
-            matching: [filter],
+        let receipts = try await relayPool.fetchEvents(
+            matching: [Filter.zapReceipts(for: eventId, recipient: pubkey, since: since)],
             timeout: 5.0
         )
-        
-        // Parse receipts
-        let receipts = events.compactMap { ZapReceipt(from: $0) }
-            .sorted { $0.paidAt > $1.paidAt }
-        
-        // Cache if for specific event
-        if let eventId = eventId {
-            zapCache[eventId] = receipts
+
+        let zaps = try await validZaps(in: receipts, to: recipients, for: eventId)
+
+        if since == nil {
+            zapCache.store(zaps, for: query)
         }
-        
-        return receipts
+        return zaps
     }
-    
+
     /// Gets total zap amount for an event or user
+    ///
+    /// Only zaps that hold up are counted; see ``fetchZaps(for:pubkey:since:)``.
+    ///
     /// - Parameters:
     ///   - eventId: Optional event ID
     ///   - pubkey: Optional pubkey
@@ -434,19 +654,14 @@ public actor SocialManager {
         for eventId: EventID? = nil,
         pubkey: PublicKey? = nil
     ) async throws -> Int64 {
-        let receipts = try await fetchZapReceipts(
-            for: eventId,
-            pubkey: pubkey
-        )
-        
-        return Self.total(of: receipts.map(\.zapRequest.amount))
+        let zaps = try await fetchZaps(for: eventId, pubkey: pubkey)
+        return Self.total(of: zaps.map(\.amountMillisats))
     }
 
     /// Adds up amounts read from zap receipts.
     ///
-    /// The amounts are whatever the receipts' authors wrote. One that is not
-    /// above zero is not counted, and a total too large for an `Int64` stops
-    /// at the largest one instead of trapping.
+    /// One that is not above zero is not counted, and a total too large for
+    /// an `Int64` stops at the largest one instead of trapping.
     static func total(of amounts: some Sequence<Int64>) -> Int64 {
         amounts.reduce(0) { total, amount in
             guard amount > 0 else { return total }
@@ -454,273 +669,403 @@ public actor SocialManager {
             return overflowed ? .max : sum
         }
     }
-    
-    // MARK: - Communities (NIP-29/NIP-72)
-    
+
+    // MARK: - Communities (NIP-72)
+
     /// Fetches a community
-    /// - Parameter communityId: The community ID
-    /// - Returns: The community
-    public func fetchCommunity(_ communityId: String) async throws -> Community {
+    ///
+    /// - Parameters:
+    ///   - communityId: The community's address,
+    ///     `34550:<author>:<identifier>` (``Community/id``)
+    ///   - forceRefresh: Whether to bypass cache
+    /// - Returns: The community, as its author last defined it
+    /// - Throws: `NostrError.validationError` if `communityId` is not a
+    ///   community's address; `NostrError.notFound` if no relay has the
+    ///   definition.
+    public func fetchCommunity(
+        _ communityId: String,
+        forceRefresh: Bool = false
+    ) async throws -> Community {
+        let (author, identifier) = try Community.parts(ofAddress: communityId)
+        let address = Community.address(author: author, identifier: identifier)
+
         // Check cache
-        if let cached = communityCache[communityId] {
+        if !forceRefresh, let cached = communityCache[address] {
             return cached
         }
-        
-        // Create filter for community definition
-        // Since Filter doesn't support d-tag filtering directly,
-        // we need to fetch all community definitions and filter client-side
-        let filter = Filter(
-            kinds: [34550], // Community definition
-            limit: 100 // Get more events and filter client-side
-        )
-        
+
         // Subscribe to get community
         let events = try await relayPool.fetchEvents(
-            matching: [filter],
+            matching: [Filter(authors: [author], kinds: [Community.kind], tags: ["d": [identifier]])],
             timeout: 5.0
         )
-        
-        // Filter events client-side to find the one with matching d-tag
-        let matchingEvent = events.first { event in
-            event.tags.contains { tag in
-                tag.count >= 2 && tag[0] == "d" && tag[1] == communityId
-            }
+
+        // A relay answers with what it likes. The community is its author's
+        // definition under this identifier, and of several versions the
+        // newest.
+        let definition = events
+            .filter { $0.kind == Community.kind && $0.pubkey == author && $0.identifier == identifier }
+            .newestVersion
+
+        guard let definition, let community = Community(from: definition) else {
+            throw NostrError.notFound(resource: "Community \(address)")
         }
-        
-        guard let event = matchingEvent,
-              let community = Community(from: event) else {
-            throw NostrError.notFound(resource: "Community \(communityId)")
-        }
-        
+
         // Cache result
-        communityCache[communityId] = community
-        
+        communityCache.store(community, for: address)
+
         return community
     }
-    
+
+    /// Fetches the communities an account has joined: the addresses on its
+    /// list of communities (NIP-51, kind 10004).
+    ///
+    /// - Parameter pubkey: The account's public key
+    /// - Returns: The communities' addresses, in the order of the list
+    public func fetchJoinedCommunities(pubkey: PublicKey) async throws -> [String] {
+        let lists = try await profileManager.fetchUserLists(pubkey: pubkey, types: [.communities])
+        return lists[.communities]?.items.compactMap { item in
+            if case .community(let id, _) = item { id } else { nil }
+        } ?? []
+    }
+
     /// Joins a community
+    ///
+    /// Joining a community is following it: its address goes on the
+    /// account's list of communities (NIP-51, kind 10004). The list is read
+    /// from the relays first and the community added to it; nothing is
+    /// published if it is on the list already.
+    ///
+    /// The community is looked up first. An address nobody defined a
+    /// community at is not joined, and the definition says on which relay
+    /// the community is found.
+    ///
     /// - Parameters:
-    ///   - communityId: The community ID
+    ///   - communityId: The community's address,
+    ///     `34550:<author>:<identifier>`
+    ///   - signer: Who signs the list
+    /// - Throws: As ``fetchCommunity(_:forceRefresh:)`` and
+    ///   ``ProfileManager/add(_:to:privately:signer:)``
+    public func joinCommunity(
+        _ communityId: String,
+        signer: any NostrSigner
+    ) async throws {
+        let community = try await fetchCommunity(communityId)
+        try await profileManager.add(
+            .community(id: community.id, relay: community.relay),
+            to: .communities,
+            signer: signer
+        )
+    }
+
+    /// Joins a community with an identity in the key store. The same as
+    /// ``joinCommunity(_:signer:)``, signed with the identity's key.
+    ///
+    /// - Parameters:
+    ///   - communityId: The community's address
     ///   - identity: Identity to use
     public func joinCommunity(
         _ communityId: String,
         using identity: String
     ) async throws {
-        guard let keyStore = keyStore else {
-            throw NostrError.configurationError(message: "KeyStore required for joining communities")
-        }
-        
-        let keyPair = try await keyStore.retrieve(identity: identity)
-        
-        // Create community join request (kind 30001)
-        var event = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: 30001,
-            tags: [
-                ["d", "communities"],
-                ["a", "34550:\(communityId)"]
-            ],
-            content: ""
-        )
-        
-        event = try keyPair.signEvent(event)
-        
-        // Publish to relays
-        try await relayPool.publish(event: event)
+        try await joinCommunity(communityId, signer: try await signer(forStoredIdentity: identity))
     }
-    
+
+    /// Leaves a community: takes its address off the account's list of
+    /// communities. Nothing is published if it is not on the list.
+    ///
+    /// - Parameters:
+    ///   - communityId: The community's address,
+    ///     `34550:<author>:<identifier>`
+    ///   - signer: Who signs the list
+    /// - Throws: `NostrError.validationError` if `communityId` is not a
+    ///   community's address; as ``ProfileManager/remove(_:from:signer:)``
+    public func leaveCommunity(
+        _ communityId: String,
+        signer: any NostrSigner
+    ) async throws {
+        let (author, identifier) = try Community.parts(ofAddress: communityId)
+        try await profileManager.remove(
+            .community(id: Community.address(author: author, identifier: identifier), relay: nil),
+            from: .communities,
+            signer: signer
+        )
+    }
+
+    /// Leaves a community with an identity in the key store. The same as
+    /// ``leaveCommunity(_:signer:)``, signed with the identity's key.
+    ///
+    /// - Parameters:
+    ///   - communityId: The community's address
+    ///   - identity: Identity to use
+    public func leaveCommunity(
+        _ communityId: String,
+        using identity: String
+    ) async throws {
+        try await leaveCommunity(communityId, signer: try await signer(forStoredIdentity: identity))
+    }
+
     /// Posts to a community
+    ///
+    /// A post is a comment (NIP-22, kind 1111) on the community's
+    /// definition, and an answer to a post is a comment on that post in the
+    /// same community. Moderators decide what is shown as part of the
+    /// community by approving it; a post is a request until then.
+    ///
+    /// The post is published to the relays of the pool. A community can ask
+    /// for posts to be sent to a relay of its own (``Community/relay``);
+    /// they reach it if it is one of the pool's.
+    ///
     /// - Parameters:
     ///   - content: Post content
-    ///   - communityId: The community ID
+    ///   - communityId: The community's address,
+    ///     `34550:<author>:<identifier>`
+    ///   - parent: The post or the answer in this community that is being
+    ///     answered; left out, the post starts a conversation of its own
+    ///   - signer: Who signs the post
+    /// - Returns: The post event
+    /// - Throws: As ``fetchCommunity(_:forceRefresh:)``;
+    ///   `NostrError.validationError` if `parent` is not a post in this
+    ///   community; ``SignerError`` if the signer returns something other
+    ///   than the post it was asked to sign; whatever the signer throws.
+    ///   Nothing is published in any of these cases.
+    @discardableResult
+    public func postToCommunity(
+        content: String,
+        communityId: String,
+        replyingTo parent: NostrEvent? = nil,
+        signer: any NostrSigner
+    ) async throws -> NostrEvent {
+        let author = try await signer.publicKey()
+
+        // Fetch community to get relay hint
+        let community = try await fetchCommunity(communityId)
+
+        let template = try Self.communityPostTemplate(content: content, community: community, replyingTo: parent)
+        let event = try await signer.signChecked(template, as: author)
+
+        // Publish to relays
+        try await relayPool.publish(event: event)
+
+        return event
+    }
+
+    /// Posts to a community with an identity in the key store. The same as
+    /// ``postToCommunity(content:communityId:replyingTo:signer:)``, signed
+    /// with the identity's key.
+    ///
+    /// - Parameters:
+    ///   - content: Post content
+    ///   - communityId: The community's address
+    ///   - parent: The post that is being answered, if one is
     ///   - identity: Identity to use
     /// - Returns: The post event
     @discardableResult
     public func postToCommunity(
         content: String,
         communityId: String,
+        replyingTo parent: NostrEvent? = nil,
         using identity: String
     ) async throws -> NostrEvent {
-        guard let keyStore = keyStore else {
-            throw NostrError.configurationError(message: "KeyStore required for posting")
-        }
-        
-        let keyPair = try await keyStore.retrieve(identity: identity)
-        
-        // Fetch community to get relay hint
-        let community = try await fetchCommunity(communityId)
-        
-        // Create community post (kind 1 with community tag)
-        var tags: [[String]] = [
-            ["a", "34550:\(communityId)"]
-        ]
-        
-        // Add relay hint if available
-        if let relay = community.relay {
-            tags.append(["relay", relay])
-        }
-        
-        var event = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: 1,
-            tags: tags,
-            content: content
+        try await postToCommunity(
+            content: content,
+            communityId: communityId,
+            replyingTo: parent,
+            signer: try await signer(forStoredIdentity: identity)
         )
-        
-        event = try keyPair.signEvent(event)
-        
-        // Publish to relays (preferably the community relay)
-        if let relay = community.relay {
-            try await relayPool.publish(event: event, to: [relay])
-        } else {
-            try await relayPool.publish(event: event)
-        }
-        
-        return event
     }
-    
-    // MARK: - Notifications (NIP-27)
-    
+
+    // MARK: - Notifications
+
     /// Fetches notifications for a user
+    ///
+    /// What an account is notified of is what others did that names it:
+    /// notes that mention it and replies in conversations it is part of,
+    /// reactions to and reposts of what it wrote, zaps it received, and
+    /// contact lists it is on.
+    ///
+    /// - A zap is listed only if its receipt holds up (see
+    ///   ``fetchZaps(for:pubkey:since:)``). When the account's Lightning
+    ///   service cannot be asked which key it signs receipts with, zaps are
+    ///   left out.
+    /// - A follow is listed once for each follower, as of the newest contact
+    ///   list of theirs that was found. A contact list does not say when a
+    ///   name was put on it: with `since`, these are the followers who
+    ///   changed their list since then, not the ones who are new.
+    /// - ``NotificationType/unfollow`` and ``NotificationType/dm`` are never
+    ///   reported, and ``Notification/relatedEvent`` is not filled in.
+    ///
+    /// Which notifications were read is remembered by this manager, for as
+    /// long as it lives (``markNotificationsAsRead(_:)``).
+    ///
+    /// - Parameters:
+    ///   - pubkey: The account to get notifications for
+    ///   - types: Notification types to fetch (nil for all)
+    ///   - since: Start date
+    ///   - unreadOnly: Whether to fetch only unread
+    ///   - limit: The most events of each kind to ask the relays for
+    /// - Returns: Array of notifications, newest first
+    public func fetchNotifications(
+        pubkey: PublicKey,
+        types: [NotificationType]? = nil,
+        since: Date? = nil,
+        unreadOnly: Bool = false,
+        limit: Int = 100
+    ) async throws -> [Notification] {
+        let pubkey = pubkey.lowercased()
+        let wanted = Set(types ?? NotificationType.allCases)
+
+        // What to ask for. Each kind is its own request: a relay that cuts
+        // the answer short would otherwise let one kind crowd out the rest.
+        var kinds: [[Int]] = []
+        if wanted.contains(.mention) || wanted.contains(.reply) {
+            kinds.append([EventKind.textNote.rawValue])
+        }
+        if wanted.contains(.reaction) {
+            kinds.append([EventKind.reaction.rawValue])
+        }
+        if wanted.contains(.repost) {
+            kinds.append(Self.repostKinds)
+        }
+        if wanted.contains(.zap) {
+            kinds.append([EventKind.zapReceipt.rawValue])
+        }
+        if wanted.contains(.follow) {
+            kinds.append([EventKind.followList.rawValue])
+        }
+        guard !kinds.isEmpty else { return [] }
+
+        // Subscribe to get all notification events
+        let events = try await relayPool.fetchEvents(
+            matching: kinds.map { Filter(kinds: $0, since: since, limit: max(1, limit), p: [pubkey]) },
+            timeout: 5.0
+        )
+
+        // Parse notifications
+        var notifications = events.compactMap { Self.notification(from: $0, for: pubkey) }
+
+        // A zap is what its receipt proves, and who sent it is in the
+        // request the receipt carries.
+        let receipts = events.filter { $0.kind == EventKind.zapReceipt.rawValue }
+        if !receipts.isEmpty, let zaps = try? await validZaps(in: receipts, to: [pubkey], for: nil) {
+            let receiptsByID = Dictionary(receipts.map { ($0.id, $0) }) { first, _ in first }
+            notifications += zaps.compactMap { zap in
+                guard zap.senderPubkey != pubkey, let receipt = receiptsByID[zap.id] else { return nil }
+                return Notification(
+                    id: Self.notificationID(of: receipt, for: pubkey),
+                    type: .zap,
+                    event: receipt,
+                    actor: zap.senderPubkey,
+                    createdAt: zap.createdAt
+                )
+            }
+        }
+
+        return Self.newestFollows(in: notifications)
+            .filter { wanted.contains($0.type) }
+            .map { notification in
+                readNotifications[notification.id] == nil ? notification : notification.read
+            }
+            .filter { !unreadOnly || !$0.isRead }
+            .sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt }
+    }
+
+    /// Fetches notifications for an identity in the key store. The same as
+    /// ``fetchNotifications(pubkey:types:since:unreadOnly:limit:)`` for the
+    /// identity's public key, which is read without unlocking the private
+    /// one.
+    ///
     /// - Parameters:
     ///   - identity: Identity to get notifications for
     ///   - types: Notification types to fetch (nil for all)
     ///   - since: Start date
     ///   - unreadOnly: Whether to fetch only unread
-    /// - Returns: Array of notifications
+    ///   - limit: The most events of each kind to ask the relays for
+    /// - Returns: Array of notifications, newest first
     public func fetchNotifications(
         for identity: String,
         types: [NotificationType]? = nil,
         since: Date? = nil,
-        unreadOnly: Bool = false
+        unreadOnly: Bool = false,
+        limit: Int = 100
     ) async throws -> [Notification] {
-        guard let keyStore = keyStore else {
-            throw NostrError.configurationError(message: "KeyStore required for notifications")
+        guard let keyStore else {
+            throw NostrError.configurationError(message: "A key store is required to name an account by a stored identity")
         }
-        
-        let keyPair = try await keyStore.retrieve(identity: identity)
-        let pubkey = keyPair.publicKey
-        
-        // Check cache
-        if let cached = notificationCache[pubkey] {
-            var filtered = cached
-            
-            if let types = types {
-                filtered = filtered.filter { types.contains($0.type) }
-            }
-            
-            if let since = since {
-                filtered = filtered.filter { $0.createdAt >= since }
-            }
-            
-            if unreadOnly {
-                filtered = filtered.filter { !$0.isRead }
-            }
-            
-            return filtered
-        }
-        
-        // Build filters for different notification types
-        var filters: [Filter] = []
-        
-        // Mentions and replies
-        filters.append(Filter(
-            kinds: [1], // Text notes
+        return try await fetchNotifications(
+            pubkey: try await keyStore.publicKey(for: identity),
+            types: types,
             since: since,
-            p: [pubkey]
-        ))
-        
-        // Reactions
-        filters.append(Filter(
-            kinds: [7], // Reactions
-            since: since,
-            p: [pubkey]
-        ))
-        
-        // Reposts
-        filters.append(Filter(
-            kinds: [6], // Reposts
-            since: since,
-            p: [pubkey]
-        ))
-        
-        // Zaps
-        filters.append(Filter(
-            kinds: [9735], // Zap receipts
-            since: since,
-            p: [pubkey]
-        ))
-        
-        // Contact list updates (follows)
-        filters.append(Filter(
-            kinds: [3], // Contact lists
-            since: since,
-            p: [pubkey]
-        ))
-        
-        // Subscribe to get all notification events
-        let events = try await relayPool.fetchEvents(
-            matching: filters,
-            timeout: 5.0
+            unreadOnly: unreadOnly,
+            limit: limit
         )
-        
-        // Parse notifications
-        var notifications: [Notification] = []
-        
-        for event in events {
-            guard let notification = try await parseNotification(
-                from: event,
-                for: pubkey
-            ) else { continue }
-            
-            notifications.append(notification)
-        }
-        
-        // Sort by date
-        notifications.sort { $0.createdAt > $1.createdAt }
-        
-        // Cache results
-        notificationCache[pubkey] = notifications
-        
-        // Apply filters
-        if let types = types {
-            notifications = notifications.filter { types.contains($0.type) }
-        }
-        
-        if unreadOnly {
-            notifications = notifications.filter { !$0.isRead }
-        }
-        
-        return notifications
     }
-    
+
     /// Marks notifications as read
+    ///
+    /// They are reported as read, and left out when only unread ones are
+    /// asked for, by every later fetch from this manager.
+    ///
     /// - Parameter notificationIds: IDs of notifications to mark as read
     public func markNotificationsAsRead(_ notificationIds: [String]) async {
-        for (pubkey, notifications) in notificationCache {
-            let updated = notifications.map { notification in
-                if notificationIds.contains(notification.id) {
-                    return Notification(
-                        id: notification.id,
-                        type: notification.type,
-                        event: notification.event,
-                        relatedEvent: notification.relatedEvent,
-                        actor: notification.actor,
-                        createdAt: notification.createdAt,
-                        isRead: true
-                    )
-                }
-                return notification
-            }
-            notificationCache[pubkey] = updated
+        for id in notificationIds {
+            readNotifications.store(true, for: id)
         }
     }
-    
+
     // MARK: - User Status (NIP-38)
-    
+
     /// Updates user status
+    ///
+    /// An account has one status of each type; setting one replaces the one
+    /// that was there. A status with no content clears it.
+    ///
+    /// - Parameters:
+    ///   - status: Status type
+    ///   - content: Status content. `nil` or empty clears the status of
+    ///     this type.
+    ///   - linkUrl: Optional link URL
+    ///   - expiresIn: Optional expiration duration, in seconds: for a song,
+    ///     until it ends
+    ///   - signer: Who signs the status
+    /// - Returns: The status event
+    /// - Throws: ``SignerError`` if the signer returns something other than
+    ///   the status it was asked to sign; whatever the signer throws.
+    ///   Nothing is published then.
+    @discardableResult
+    public func updateStatus(
+        _ status: UserStatus.StatusType,
+        content: String? = nil,
+        linkUrl: String? = nil,
+        expiresIn: TimeInterval? = nil,
+        signer: any NostrSigner
+    ) async throws -> NostrEvent {
+        let author = try await signer.publicKey()
+        let key = StatusKey(author: author, type: status)
+
+        let template = Self.statusTemplate(
+            status,
+            content: content,
+            linkUrl: linkUrl,
+            expiresIn: expiresIn,
+            replacing: publishedStatuses[key]
+        )
+        let event = try await signer.signChecked(template, as: author)
+
+        // Publish to relays
+        try await relayPool.publish(event: event)
+
+        // What was cached is no longer the account's status.
+        publishedStatuses.store(event, for: key)
+        statusCache.remove(author)
+
+        return event
+    }
+
+    /// Updates the status of an identity in the key store. The same as
+    /// ``updateStatus(_:content:linkUrl:expiresIn:signer:)``, signed with
+    /// the identity's key.
+    ///
     /// - Parameters:
     ///   - status: Status type
     ///   - content: Status content
@@ -736,230 +1081,433 @@ public actor SocialManager {
         expiresIn: TimeInterval? = nil,
         using identity: String
     ) async throws -> NostrEvent {
-        guard let keyStore = keyStore else {
-            throw NostrError.configurationError(message: "KeyStore required for status updates")
-        }
-        
-        let keyPair = try await keyStore.retrieve(identity: identity)
-        
-        // Build tags
-        var tags: [[String]] = [
-            ["d", status.rawValue]
-        ]
-        
-        if let linkUrl = linkUrl {
-            tags.append(["r", linkUrl])
-        }
-        
-        if let expiresIn = expiresIn {
-            let expirationTime = Date().addingTimeInterval(expiresIn)
-            tags.append(["expiration", String(Int(expirationTime.timeIntervalSince1970))])
-        }
-        
-        // Create status event (kind 30315)
-        var event = NostrEvent(
-            pubkey: keyPair.publicKey,
-            createdAt: Date(),
-            kind: 30315,
-            tags: tags,
-            content: content ?? ""
-        )
-        
-        event = try keyPair.signEvent(event)
-        
-        // Publish to relays
-        try await relayPool.publish(event: event)
-        
-        // Update cache
-        let userStatus = UserStatus(
-            pubkey: keyPair.publicKey,
-            status: status,
+        try await updateStatus(
+            status,
             content: content,
             linkUrl: linkUrl,
-            expiresAt: expiresIn.map { Date().addingTimeInterval($0) }
+            expiresIn: expiresIn,
+            signer: try await signer(forStoredIdentity: identity)
         )
-        statusCache[keyPair.publicKey] = userStatus
-        
-        return event
     }
-    
+
     /// Fetches user status
-    /// - Parameter pubkey: The user's public key
-    /// - Returns: The user's current status
-    public func fetchStatus(for pubkey: PublicKey) async throws -> UserStatus? {
-        // Check cache
-        if let cached = statusCache[pubkey] {
-            // Check if expired
-            if let expiresAt = cached.expiresAt, expiresAt < Date() {
-                statusCache.removeValue(forKey: pubkey)
-            } else {
-                return cached
-            }
+    ///
+    /// - Parameters:
+    ///   - pubkey: The user's public key
+    ///   - forceRefresh: Whether to bypass cache
+    /// - Returns: The user's current status: of the statuses that are set
+    ///   and have not run out, the one that was set last
+    public func fetchStatus(
+        for pubkey: PublicKey,
+        forceRefresh: Bool = false
+    ) async throws -> UserStatus? {
+        try await fetchStatuses(for: pubkey, forceRefresh: forceRefresh).values
+            .max { $0.createdAt < $1.createdAt }
+    }
+
+    /// Fetches every status a user has set: what they are doing, what they
+    /// are listening to.
+    ///
+    /// - Parameters:
+    ///   - pubkey: The user's public key
+    ///   - forceRefresh: Whether to bypass cache
+    /// - Returns: The statuses that are set and have not run out, by type
+    public func fetchStatuses(
+        for pubkey: PublicKey,
+        forceRefresh: Bool = false
+    ) async throws -> [UserStatus.StatusType: UserStatus] {
+        let pubkey = pubkey.lowercased()
+
+        // Check cache. What was current when it was cached may have run out
+        // since.
+        if !forceRefresh, let cached = statusCache[pubkey] {
+            return cached.filter { !$0.value.isExpired() }
         }
-        
-        // Create filter for status events
-        let filter = Filter(
-            authors: [pubkey],
-            kinds: [30315], // User status
-            limit: 10 // Get multiple to find the most recent valid one
-        )
-        
+
         // Subscribe to get status
         let events = try await relayPool.fetchEvents(
-            matching: [filter],
+            matching: [Filter(authors: [pubkey], kinds: [UserStatus.kind], limit: 20)],
             timeout: 3.0
         )
-        
-        // Find most recent non-expired status
-        for event in events.sorted(by: { $0.createdAt > $1.createdAt }) {
-            guard let status = parseUserStatus(from: event) else { continue }
-            
-            // Check if expired
-            if let expiresAt = status.expiresAt, expiresAt < Date() {
-                continue
-            }
-            
-            // Cache and return
-            statusCache[pubkey] = status
-            return status
+
+        // What this manager published counts too: a relay may not serve it
+        // yet.
+        let published = UserStatus.StatusType.allCases.compactMap {
+            publishedStatuses[StatusKey(author: pubkey, type: $0)]
         }
-        
-        return nil
+
+        let statuses = Self.currentStatuses(in: events + published, of: pubkey)
+        statusCache.store(statuses, for: pubkey)
+        return statuses
     }
-    
+
     // MARK: - Private Methods
-    
-    private func fetchLNURLFromAddress(_ address: String) async throws -> String {
-        let parts = address.split(separator: "@")
-        guard parts.count == 2 else {
-            throw NostrError.validationError(
-                field: "address",
-                reason: "Invalid Lightning address format"
-            )
-        }
-        
-        let user = String(parts[0])
-        let domain = String(parts[1])
 
-        // URLComponents percent-encodes the path and validates the domain,
-        // so malformed input produces a clean error instead of crashing.
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = domain
-        components.path = "/.well-known/lnurlp/\(user)"
+    /// The signer for an identity whose key is in the key store.
+    private func signer(forStoredIdentity identity: String) async throws -> KeyPairSigner {
+        guard let keyStore else {
+            throw NostrError.configurationError(message: "A key store is required to sign with a stored identity")
+        }
+        return KeyPairSigner(try await keyStore.retrieve(identity: identity))
+    }
 
-        guard let url = components.url else {
-            throw NostrError.validationError(
-                field: "address",
-                reason: "Invalid Lightning address"
-            )
+    private func fetchEvent(_ eventId: EventID) async throws -> NostrEvent? {
+        // Check cache first
+        if let event = await eventCache.query(filter: Filter(ids: [eventId], limit: 1)).first {
+            return event
         }
-        
-        let (data, _) = try await URLSession.shared.data(from: url)
-        
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let callback = json["callback"] as? String else {
-            throw NostrError.validationError(
-                field: "lnurl",
-                reason: "Invalid LNURL response"
-            )
-        }
-        
-        return callback
+
+        // Fetch from relays
+        let events = try await relayPool.fetchEvents(
+            matching: [Filter(ids: [eventId], limit: 1)],
+            timeout: 3.0
+        )
+
+        guard let event = events.first(where: { $0.id == eventId }) else { return nil }
+        _ = try? await eventCache.store(event)
+        return event
     }
-    
-    private func parseNotification(
-        from event: NostrEvent,
-        for pubkey: PublicKey
-    ) async throws -> Notification? {
-        let id = "\(event.id):\(pubkey)"
-        
-        switch event.kind {
-        case 1: // Text note - check for mention or reply
-            if event.tags.contains(where: { $0.count >= 2 && $0[0] == "p" && $0[1] == pubkey }) {
-                // Check if it's a reply
-                let isReply = event.tags.contains(where: { $0.count >= 2 && $0[0] == "e" })
-                
-                return Notification(
-                    id: id,
-                    type: isReply ? .reply : .mention,
-                    event: event,
-                    actor: event.pubkey,
-                    createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-                )
-            }
-            
-        case 3: // Contact list - check for follow
-            if event.tags.contains(where: { $0.count >= 2 && $0[0] == "p" && $0[1] == pubkey }) {
-                return Notification(
-                    id: id,
-                    type: .follow,
-                    event: event,
-                    actor: event.pubkey,
-                    createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-                )
-            }
-            
-        case 6: // Repost
-            return Notification(
-                id: id,
-                type: .repost,
-                event: event,
-                actor: event.pubkey,
-                createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-            )
-            
-        case 7: // Reaction
-            return Notification(
-                id: id,
-                type: .reaction,
-                event: event,
-                actor: event.pubkey,
-                createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-            )
-            
-        case 9735: // Zap receipt
-            if let zapReceipt = ZapReceipt(from: event) {
-                return Notification(
-                    id: id,
-                    type: .zap,
-                    event: event,
-                    actor: zapReceipt.zapRequest.event.pubkey,
-                    createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
-                )
-            }
-            
-        default:
-            break
+
+    private func zapRequest(
+        to recipient: PublicKey,
+        amount: Int64,
+        comment: String?,
+        eventID: EventID?,
+        coordinate: String?,
+        eventKind: Int?,
+        signer: any NostrSigner
+    ) async throws -> ZapRequest {
+        let sender = try await signer.publicKey()
+
+        // Where the recipient is paid, and whether a payment there can be a
+        // zap. Asked before the signer is: a request nobody can use is not
+        // worth a signature.
+        guard let (address, service) = try await lightningService(of: recipient) else {
+            throw ZapError.noLightningAddress
         }
-        
-        return nil
+        guard service.supportsZaps else {
+            throw ZapError.zapsNotSupported
+        }
+        // The comment travels in the request and is not held to the
+        // service's limit for comments on plain payments.
+        try service.validate(amountMillisats: amount)
+
+        let lnurl = try LNURL.encode(address)
+        let template = try NIP57.zapRequestTemplate(
+            amountMillisats: amount,
+            recipient: recipient,
+            relays: await receiptRelays(),
+            eventID: eventID,
+            coordinate: coordinate,
+            eventKind: eventKind,
+            lnurl: lnurl,
+            comment: comment ?? ""
+        )
+        let event = try await signer.signChecked(template, as: sender)
+
+        return ZapRequest(
+            id: event.id,
+            recipient: recipient.lowercased(),
+            amount: amount,
+            comment: comment.flatMap { $0.isEmpty ? nil : $0 },
+            relays: event.tags.first { $0.first == "relays" }.map { Array($0.dropFirst()) } ?? [],
+            event: event,
+            lnurl: lnurl,
+            service: service
+        )
     }
-    
-    private func parseUserStatus(from event: NostrEvent) -> UserStatus? {
-        guard event.kind == 30315 else { return nil }
-        
-        // Extract status type from d-tag
-        guard let dTag = event.tags.first(where: { $0.count >= 2 && $0[0] == "d" }),
-              let statusType = UserStatus.StatusType(rawValue: dTag[1]) else {
+
+    /// The relays a zap receipt is asked to be published on: the ones this
+    /// pool reads from, since this is where it will be looked for. No more
+    /// than a service can be expected to publish to.
+    private func receiptRelays() async -> [String] {
+        await relayPool.connectedRelays
+            .filter { $0.metadata?.read ?? true }
+            .sorted {
+                let (first, second) = ($0.metadata?.isPrimary ?? false, $1.metadata?.isPrimary ?? false)
+                return first == second ? $0.url < $1.url : first
+            }
+            .prefix(Self.mostReceiptRelays)
+            .map(\.url)
+    }
+
+    private static let mostReceiptRelays = 10
+
+    /// The Lightning service of an account: the address its profile says
+    /// payments go to, and what the service at that address says about
+    /// itself.
+    ///
+    /// - Returns: `nil` if the profile names no service.
+    /// - Throws: `LNURLError` if the answer is not what LNURL-pay describes;
+    ///   what the transport throws if the service cannot be asked.
+    private func lightningService(of pubkey: PublicKey) async throws -> (address: URL, service: LNURLPayInfo)? {
+        let profile = try await profileManager.fetchProfile(pubkey: pubkey)
+        guard let address = LightningAddress.payRequestURL(lud16: profile.lud16, lud06: profile.lud06) else {
             return nil
         }
-        
-        // Extract link URL
-        let linkUrl = event.tags.first(where: { $0.count >= 2 && $0[0] == "r" })?[1]
-        
-        // Extract expiration
-        let expiresAt = event.tags.first(where: { $0.count >= 2 && $0[0] == "expiration" })
-            .flatMap { Int($0[1]) }
-            .map { Date(timeIntervalSince1970: TimeInterval($0)) }
-        
+
+        if let cached = serviceCache[address] {
+            return (address, cached)
+        }
+
+        let service = try LNURLPayInfo.decode(from: try await lnurlTransport.data(from: address))
+        serviceCache.store(service, for: address)
+        return (address, service)
+    }
+
+    /// The key the Lightning service of an account signs zap receipts with.
+    ///
+    /// - Returns: `nil` if the account has no service that issues receipts:
+    ///   its profile names none, or what answers there is not one.
+    /// - Throws: What the transport throws if the service cannot be asked.
+    ///   That is not an answer.
+    private func zapProvider(of pubkey: PublicKey) async throws -> PublicKey? {
+        do {
+            guard let (_, service) = try await lightningService(of: pubkey), service.supportsZaps else {
+                return nil
+            }
+            return service.nostrPubkey
+        } catch is LNURLError {
+            return nil
+        }
+    }
+
+    /// The zaps that the receipts among `events` prove were paid to one of
+    /// `recipients`, newest first.
+    ///
+    /// - Parameters:
+    ///   - events: Zap receipts as they came from relays
+    ///   - recipients: The accounts whose zaps are wanted. A receipt for
+    ///     anyone else is not looked into.
+    ///   - eventID: The event the zaps have to be for, if one
+    private func validZaps(
+        in events: [NostrEvent],
+        to recipients: Set<PublicKey>,
+        for eventID: EventID?
+    ) async throws -> [Zap] {
+        // Each recipient's service is asked once, and no more services than
+        // an event can reasonably pay: the event's author chose them.
+        var providers: [PublicKey: PublicKey?] = [:]
+        var requests = Set<EventID>()
+        var zaps: [Zap] = []
+
+        for event in events {
+            guard let receipt = ZapReceipt(from: event) else { continue }
+            let recipient = receipt.recipientPubkey.lowercased()
+            guard recipients.contains(recipient) else { continue }
+
+            let provider: PublicKey?
+            if let known = providers[recipient] {
+                provider = known
+            } else {
+                guard providers.count < Self.mostZapServices else { continue }
+                provider = try await zapProvider(of: recipient)
+                providers.updateValue(provider, forKey: recipient)
+            }
+
+            guard let provider, let zap = try? receipt.validate(expectedProviderPubkey: provider) else { continue }
+            if let eventID, zap.eventID != eventID { continue }
+            // One request is one payment, however many receipts there are
+            // for it.
+            guard requests.insert(zap.requestID).inserted else { continue }
+            zaps.append(zap)
+        }
+
+        return zaps.sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt }
+    }
+
+    private static let mostZapServices = 8
+
+    // MARK: - Building Events
+
+    /// A post in `community` (NIP-72), or an answer to one, ready for a
+    /// signer.
+    ///
+    /// A post names the community's definition as what it is about and as
+    /// what it answers. An answer keeps the community as what the
+    /// conversation is about, and names the post it answers.
+    static func communityPostTemplate(
+        content: String,
+        community: Community,
+        replyingTo parent: NostrEvent? = nil
+    ) throws -> UnsignedEvent {
+        if let parent {
+            guard parent.commentRoot?.coordinate == community.id,
+                  let answer = NIP22.replyTemplate(content: content, to: parent, relayHint: community.relay) else {
+                throw NostrError.validationError(field: "replyingTo", reason: "Not a post in this community")
+            }
+            return answer
+        }
+
+        func tag(_ name: String, _ value: String) -> [String] {
+            community.relay.map { [name, value, $0] } ?? [name, value]
+        }
+        let kind = String(Community.kind)
+
+        return UnsignedEvent(
+            kind: EventKind.comment,
+            content: content,
+            tags: [
+                tag("A", community.id),
+                tag("a", community.id),
+                tag("P", community.author),
+                tag("p", community.author),
+                ["K", kind],
+                ["k", kind]
+            ]
+        )
+    }
+
+    /// A status (NIP-38), ready for a signer.
+    ///
+    /// - Parameter current: The status of this type the account has now, if
+    ///   it is known: the new one is dated after it, so that it replaces it
+    ///   even when both are set within the same second.
+    static func statusTemplate(
+        _ status: UserStatus.StatusType,
+        content: String? = nil,
+        linkUrl: String? = nil,
+        expiresIn: TimeInterval? = nil,
+        replacing current: NostrEvent? = nil,
+        now: Date = Date()
+    ) -> UnsignedEvent {
+        let createdAt = max(now, current.map { Date(timeIntervalSince1970: TimeInterval($0.createdAt + 1)) } ?? now)
+
+        // Build tags
+        var tags = [["d", status.rawValue]]
+
+        if let linkUrl, !linkUrl.isEmpty {
+            tags.append(["r", linkUrl])
+        }
+
+        // Something that is not a length of time expires nothing.
+        if let expiresIn, expiresIn.isFinite, expiresIn > 0 {
+            tags.append(NIP40.expirationTag(at: createdAt.addingTimeInterval(expiresIn)))
+        }
+
+        return UnsignedEvent(kind: UserStatus.kind, content: content ?? "", tags: tags, createdAt: createdAt)
+    }
+
+    // MARK: - Reading Events
+
+    /// The kinds of a repost (NIP-18): of a text note, and of anything else.
+    private static let repostKinds = [6, 16]
+
+    private static func notificationID(of event: NostrEvent, for pubkey: PublicKey) -> String {
+        "\(event.id):\(pubkey)"
+    }
+
+    /// What `event` notifies the account `pubkey` of, if anything.
+    ///
+    /// Zap receipts are not read here: a receipt has to be checked against
+    /// the account's Lightning service before it counts.
+    static func notification(from event: NostrEvent, for pubkey: PublicKey) -> Notification? {
+        // Nobody is notified of what they did themselves.
+        guard event.pubkey != pubkey else { return nil }
+
+        func names(_ tag: [String]) -> Bool {
+            tag.count >= 2 && tag[0] == "p" && tag[1].lowercased() == pubkey
+        }
+        guard event.tags.contains(where: names) else { return nil }
+
+        let type: NotificationType
+        switch event.kind {
+        case EventKind.textNote.rawValue:
+            type = event.replyToEventId == nil ? .mention : .reply
+
+        case EventKind.followList.rawValue:
+            type = .follow
+
+        case _ where repostKinds.contains(event.kind):
+            type = .repost
+
+        case EventKind.reaction.rawValue:
+            // A reaction is to the author its last `p` tag names (NIP-25).
+            // The ones before it are the others in the thread.
+            guard let author = event.tags.last(where: { $0.count >= 2 && $0[0] == "p" }), names(author) else {
+                return nil
+            }
+            type = .reaction
+
+        default:
+            return nil
+        }
+
+        return Notification(
+            id: notificationID(of: event, for: pubkey),
+            type: type,
+            event: event,
+            actor: event.pubkey,
+            createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
+        )
+    }
+
+    /// `notifications` with one follow for each follower: the one from the
+    /// newest of their contact lists.
+    ///
+    /// A contact list is replaced whenever its owner changes anything on
+    /// it, and relays do not all learn of each replacement. Every version
+    /// that names the account would otherwise be a follow of its own.
+    static func newestFollows(in notifications: [Notification]) -> [Notification] {
+        var newest: [PublicKey: NostrEvent] = [:]
+        for notification in notifications where notification.type == .follow {
+            if let known = newest[notification.actor], !notification.event.replaces(known) { continue }
+            newest[notification.actor] = notification.event
+        }
+        return notifications.filter { $0.type != .follow || newest[$0.actor]?.id == $0.event.id }
+    }
+
+    /// The statuses `pubkey` has set, by type, as `events` show them.
+    ///
+    /// An account has one status of each type: of several versions the
+    /// newest, also when that one says the status was cleared or has run
+    /// out — an older version does not come back in its place.
+    static func currentStatuses(
+        in events: [NostrEvent],
+        of pubkey: PublicKey,
+        at date: Date = Date()
+    ) -> [UserStatus.StatusType: UserStatus] {
+        let statuses = Dictionary(grouping: events.filter { $0.kind == UserStatus.kind && $0.pubkey == pubkey }, by: \.identifier)
+            .values
+            .compactMap(\.newestVersion)
+            .compactMap(userStatus(from:))
+            .filter { !$0.isExpired(at: date) }
+        return Dictionary(statuses.map { ($0.status, $0) }) { first, _ in first }
+    }
+
+    /// The status `event` sets; `nil` if it is not a status of a known type,
+    /// or clears one: a status with no content is no status (NIP-38).
+    static func userStatus(from event: NostrEvent) -> UserStatus? {
+        guard event.kind == UserStatus.kind,
+              let type = event.identifier.flatMap(UserStatus.StatusType.init(rawValue:)),
+              !event.content.isEmpty else {
+            return nil
+        }
+
         return UserStatus(
             pubkey: event.pubkey,
-            status: statusType,
-            content: event.content.isEmpty ? nil : event.content,
-            linkUrl: linkUrl,
-            expiresAt: expiresAt,
+            status: type,
+            content: event.content,
+            // Extract link URL
+            linkUrl: event.tags.first { $0.count >= 2 && $0[0] == "r" }?[1],
+            // Extract expiration
+            expiresAt: NIP40.expirationDate(from: event),
             createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt))
+        )
+    }
+}
+
+private extension SocialManager.Notification {
+    /// This notification, read.
+    var read: SocialManager.Notification {
+        SocialManager.Notification(
+            id: id,
+            type: type,
+            event: event,
+            relatedEvent: relatedEvent,
+            actor: actor,
+            createdAt: createdAt,
+            isRead: true
         )
     }
 }

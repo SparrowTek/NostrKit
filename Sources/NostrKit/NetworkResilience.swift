@@ -15,10 +15,15 @@ public struct ResilienceConfiguration: Sendable {
     /// Jitter factor (0.0 to 1.0) for randomizing delays
     public let jitterFactor: Double
     
-    /// Maximum number of reconnection attempts
+    /// The most attempts made in a row to reach a relay before it is given
+    /// up on.
+    ///
+    /// A relay counts as reached when a connection to it has lasted a few
+    /// seconds. One that lets a client in only to drop it at once uses up
+    /// attempts like one that cannot be dialed.
     public let maxAttempts: Int
     
-    /// Heartbeat interval in seconds
+    /// Seconds between heartbeats; `0` turns the heartbeat off
     public let heartbeatInterval: TimeInterval
     
     /// Heartbeat timeout in seconds
@@ -73,55 +78,58 @@ public struct ResilienceConfiguration: Sendable {
         heartbeatTimeout: 15.0,
         autoResubscribe: true
     )
+
+    /// The shortest wait between two attempts, whatever the other values say.
+    private static let minimumDelay: TimeInterval = 0.1
+
+    /// How long to wait before reconnection attempt `attempt`, counted from 1.
+    ///
+    /// The wait starts at ``initialDelay`` and is multiplied by
+    /// ``backoffMultiplier`` for every attempt that came before, up to
+    /// ``maxDelay``. It is then moved up or down at random by at most
+    /// ``jitterFactor`` of itself, so that clients which lost a relay at the
+    /// same moment do not all come back to it at the same moment.
+    public func delay(forAttempt attempt: Int) -> TimeInterval {
+        let earlierAttempts = Double(max(attempt, 1) - 1)
+        let delay = min(initialDelay * pow(backoffMultiplier, earlierAttempts), maxDelay)
+
+        let spread = delay * min(max(jitterFactor, 0), 1)
+        guard spread > 0 else { return max(delay, Self.minimumDelay) }
+        return max(delay + Double.random(in: -spread...spread), Self.minimumDelay)
+    }
 }
 
-/// Manages exponential backoff with jitter for reconnection attempts
+/// Counts reconnection attempts and says how long to wait before each.
+///
+/// The waits are those of ``ResilienceConfiguration/delay(forAttempt:)``.
 public actor BackoffManager {
     private let config: ResilienceConfiguration
-    private var attemptCount: Int = 0
-    private var currentDelay: TimeInterval
+    private var attemptCount = 0
     
     public init(config: ResilienceConfiguration) {
         self.config = config
-        self.currentDelay = config.initialDelay
     }
     
-    /// Calculates the next delay with exponential backoff and jitter
+    /// Counts one more attempt and returns how long to wait before it, or
+    /// `nil` once ``ResilienceConfiguration/maxAttempts`` have been made.
     public func nextDelay() -> TimeInterval? {
-        guard attemptCount < config.maxAttempts else {
-            return nil // Max attempts reached
-        }
+        guard attemptCount < config.maxAttempts else { return nil }
         
         attemptCount += 1
-        
-        // Calculate base delay with exponential backoff
-        let baseDelay = min(
-            currentDelay * pow(config.backoffMultiplier, Double(attemptCount - 1)),
-            config.maxDelay
-        )
-        
-        // Add jitter
-        let jitterRange = baseDelay * config.jitterFactor
-        let jitter = Double.random(in: -jitterRange...jitterRange)
-        let delayWithJitter = max(0.1, baseDelay + jitter)
-        
-        currentDelay = baseDelay
-        
-        return delayWithJitter
+        return config.delay(forAttempt: attemptCount)
     }
     
-    /// Resets the backoff state
+    /// Starts counting again, as after a connection that held.
     public func reset() {
         attemptCount = 0
-        currentDelay = config.initialDelay
     }
     
-    /// Returns the current attempt count
+    /// How many attempts have been counted since the last ``reset()``.
     public var attempts: Int {
         attemptCount
     }
     
-    /// Returns whether max attempts have been reached
+    /// Whether every attempt the configuration allows has been made.
     public var isExhausted: Bool {
         attemptCount >= config.maxAttempts
     }
@@ -213,11 +221,13 @@ public actor HeartbeatManager {
 /// Manages subscription state for automatic resubscription
 public actor SubscriptionStateManager {
     public struct SubscriptionInfo: Sendable {
-        let filters: [Filter]
-        let timestamp: Date
+        public let filters: [Filter]
+        public let timestamp: Date
     }
     
     private var activeSubscriptions: [String: SubscriptionInfo] = [:]
+    
+    public init() {}
     
     /// Records a subscription
     public func recordSubscription(id: String, filters: [Filter]) {
@@ -271,17 +281,36 @@ public enum ConnectionState: Sendable {
     }
 }
 
-/// Statistics for connection resilience
+/// What a ``ResilientRelayService`` has been through.
 public struct ResilienceStatistics: Sendable {
-    public let totalReconnections: Int
-    public let successfulReconnections: Int
-    public let failedReconnections: Int
-    public let totalHeartbeatsSent: Int
-    public let totalHeartbeatsReceived: Int
-    public let averageReconnectionTime: TimeInterval?
-    public let lastDisconnection: Date?
-    public let lastReconnection: Date?
-    public let currentUptime: TimeInterval?
+    /// How many times a lost connection was dialed again, whatever came of it.
+    public var totalReconnections: Int
+    
+    /// How many of those attempts brought the connection back.
+    public var successfulReconnections: Int
+    
+    /// How many of them did not.
+    public var failedReconnections: Int
+    
+    /// How many times the relay was asked whether it is still there.
+    public var totalHeartbeatsSent: Int
+    
+    /// How many of those questions it answered.
+    public var totalHeartbeatsReceived: Int
+    
+    /// How long a successful reconnection took on average, in seconds, not
+    /// counting the wait before it. `nil` until there has been one.
+    public var averageReconnectionTime: TimeInterval?
+    
+    /// When the connection was last lost.
+    public var lastDisconnection: Date?
+    
+    /// When it was last brought back.
+    public var lastReconnection: Date?
+    
+    /// How long the present connection has been up, in seconds; `nil` while
+    /// there is none.
+    public var currentUptime: TimeInterval?
     
     public init(
         totalReconnections: Int = 0,

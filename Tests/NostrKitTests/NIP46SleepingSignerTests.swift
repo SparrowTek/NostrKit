@@ -219,6 +219,71 @@ struct NIP46SleepingSignerTests {
         await harness.stop()
     }
 
+    @Test("A Keychain that cannot be read is not a pairing that is gone, and the pairing is taken up once it can be read")
+    func resumeWhileTheKeychainIsLocked() async throws {
+        let harness = try await makePairedHarness()
+        await harness.manager.disconnect()
+
+        // The app is launched while the device is locked.
+        await harness.storage.lock()
+        let relaunched = harness.relaunchedManager()
+        await #expect(throws: KeychainWrapper.KeychainError.self) {
+            try await relaunched.resume()
+        }
+        #expect(relaunched.connectionState == .disconnected)
+        #expect(relaunched.activeConnection == nil)
+        await #expect(throws: KeychainWrapper.KeychainError.self) {
+            try await relaunched.reconnect()
+        }
+
+        // Unlocked, and brought to the front.
+        await harness.storage.unlock()
+        await relaunched.refreshConnections()
+
+        #expect(relaunched.connectionState == .connected)
+        #expect(relaunched.userPublicKey == harness.userPubkey)
+        #expect(try await relaunched.ping())
+
+        await relaunched.disconnect()
+        await harness.stop()
+    }
+
+    @Test("A Keychain that could not be read and turns out to hold nothing leaves nothing to resume")
+    func resumeWhileAnEmptyKeychainIsLocked() async throws {
+        let harness = try await makeHarness()
+        await harness.storage.lock()
+        await #expect(throws: KeychainWrapper.KeychainError.self) {
+            try await harness.manager.resume()
+        }
+
+        await harness.storage.unlock()
+        await harness.manager.refreshConnections()
+
+        #expect(harness.manager.connectionState == .disconnected)
+        #expect(try await harness.manager.resume() == false)
+        await harness.stop()
+    }
+
+    @Test("A pairing that is disconnected after its Keychain could not be read is not brought back by a refresh")
+    func disconnectSettlesAnOwedResume() async throws {
+        let harness = try await makePairedHarness()
+        await harness.manager.disconnect()
+
+        await harness.storage.lock()
+        let relaunched = harness.relaunchedManager()
+        await #expect(throws: KeychainWrapper.KeychainError.self) {
+            try await relaunched.resume()
+        }
+        await relaunched.disconnect()
+
+        await harness.storage.unlock()
+        await relaunched.refreshConnections()
+
+        #expect(relaunched.connectionState == .disconnected)
+        #expect(relaunched.activeConnection == nil)
+        await harness.stop()
+    }
+
     // MARK: - Requests that outlast the signer's absence
 
     @Test("A signature asked for while the signer is away arrives once the signer is back")
@@ -425,6 +490,55 @@ struct NIP46SleepingSignerTests {
 
         #expect(harness.manager.connectionState == .connected)
         #expect(harness.manager.userPublicKey == harness.userPubkey)
+        await harness.stop()
+    }
+
+    // MARK: - Relays that drop
+
+    @Test("When the relay hangs up, the pairing stays up, says the relay is gone, and is back on it without being asked")
+    func relayLossAndReturn() async throws {
+        let harness = try await makePairedHarness()
+        #expect(await eventually(timeout: 5) { await harness.manager.hasRelayConnection })
+        #expect(harness.manager.connectedRelays == [harness.url])
+
+        let connectionsBefore = harness.relay.acceptedConnectionCount
+        harness.relay.dropConnections()
+
+        // The manager sees it, and the pairing is no less a pairing for it.
+        #expect(await eventually(timeout: 5) { await !harness.manager.hasRelayConnection })
+        #expect(harness.manager.connectionState == .connected)
+
+        // Both pools dial again by themselves: the client's and the signer's.
+        #expect(await eventually(timeout: 15) { await harness.manager.hasRelayConnection })
+        #expect(await eventually(timeout: 15) { harness.relay.acceptedConnectionCount >= connectionsBefore + 2 })
+        #expect(harness.manager.connectionState == .connected)
+
+        // And what is asked now is answered, without reconnect() or refreshConnections().
+        let signed = try await harness.manager.signEvent(note("after the relay came back"))
+        #expect(signed.content == "after the relay came back")
+        await harness.stop()
+    }
+
+    @Test("A request waiting when the relay hangs up is sent again as soon as the relay is back, long before its next repeat is due")
+    func waitingRequestIsSentWhenTheRelayReturns() async throws {
+        let harness = try await makePairedHarness()
+        // Repeats are half a minute apart. What sends the request again below is the relay
+        // coming back.
+        harness.manager.retransmission = .every(30)
+        await harness.signer.stop()
+
+        let signing = Task { try await harness.manager.signEvent(note("asked before the drop")) }
+        #expect(await eventually(timeout: 5) { await harness.manager.pendingRequestCount == 1 })
+
+        harness.relay.dropConnections()
+        try await harness.signer.start()
+
+        let clock = ContinuousClock()
+        let dropped = clock.now
+        let signed = try await signing.value
+        #expect(signed.content == "asked before the drop")
+        #expect(clock.now - dropped < .seconds(15))
+        #expect(await harness.userKeys.signatures == 1)
         await harness.stop()
     }
 

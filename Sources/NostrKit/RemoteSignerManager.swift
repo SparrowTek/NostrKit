@@ -51,12 +51,12 @@ import OSLog
 /// ### Client-Initiated (nostrconnect://)
 /// Your app creates a `nostrconnect://` URI for the user to scan:
 /// ```swift
-/// let uri = signerManager.createNostrConnectURI(
+/// let uri = try signerManager.createNostrConnectURI(
 ///     relays: ["wss://relay.example.com"],
-///     name: "My App",
-///     permissions: [.init(method: .signEvent)]
+///     permissions: [NIP46.Permission(method: .signEvent)],
+///     name: "My App"
 /// )
-/// // Display URI as QR code
+/// // Show uri.toString() as a QR code, then:
 /// try await signerManager.waitForConnection(uri: uri)
 /// ```
 ///
@@ -73,11 +73,15 @@ import OSLog
 ///   itself comes back from the background, where iOS let them die.
 /// - ``pendingRequestCount`` and ``lastResponseAt`` say whether the signer is
 ///   answering, for the app to show.
+/// - ``hasRelayConnection`` says whether anything can reach the signer at
+///   all right now. The relays reconnect by themselves; nothing has to be
+///   called when they drop.
 ///
 /// ## Example Usage
 ///
 /// ```swift
-/// @State private var signerManager = RemoteSignerManager()
+/// // One for the app: `@State` of the app or of its root view
+/// let signerManager = RemoteSignerManager()
 ///
 /// // Connect using bunker URI
 /// try await signerManager.connect(bunkerURI: "bunker://...")
@@ -111,7 +115,7 @@ public class RemoteSignerManager {
         ///
         /// Where the connection started out is not necessarily where it
         /// stays: the signer decides, and says so in answer to
-        /// `switch_relays`. See ``RemoteSignerManager/switchRelays()``.
+        /// `switch_relays`. See ``RemoteSignerManager/switchRelays(timeout:)``.
         public var relays: [String]
         
         /// The secret for connection authentication.
@@ -144,7 +148,13 @@ public class RemoteSignerManager {
         }
     }
     
-    /// The current state of the signer connection.
+    /// The state of the pairing with the signer.
+    ///
+    /// This is about the pairing, not about the sockets under it. A pairing
+    /// that is ``connected`` stays so while its relays are down for a
+    /// moment: they are dialed again without anyone asking, and
+    /// ``RemoteSignerManager/hasRelayConnection`` is what says whether one
+    /// is up.
     public enum ConnectionState: Equatable, Sendable {
         /// No active connection.
         case disconnected
@@ -305,6 +315,21 @@ public class RemoteSignerManager {
     /// launch.
     public private(set) var lastResponseAt: Date?
     
+    /// The pairing's relays that are connected right now.
+    ///
+    /// Requests and their answers travel through these. While there are
+    /// none, nothing reaches the signer. The relays are being dialed again
+    /// by themselves, ``connectionState`` stays what it was — the pairing
+    /// has not changed — and a request made in the meantime fails at once,
+    /// unless ``retransmission`` is on: then it waits, and goes out the
+    /// moment a relay is back.
+    public private(set) var connectedRelays: Set<String> = []
+    
+    /// Whether any of the pairing's relays is connected right now.
+    public var hasRelayConnection: Bool {
+        !connectedRelays.isEmpty
+    }
+    
     // MARK: - Private Properties
     
     private let relayPool: any WalletRelayPool
@@ -318,7 +343,23 @@ public class RemoteSignerManager {
     private var responseSubscription: String?
 
     /// Task draining the standing subscription and routing responses.
-    private var responseListenerTask: Task<Void, Never>?
+    @ObservationIgnored private var responseListenerTask: Task<Void, Never>?
+    
+    /// Task following the pool's connections for ``connectedRelays``.
+    @ObservationIgnored private var relayStateTask: Task<Void, Never>?
+    
+    /// The relays this manager has put into the pool: those of the pairing
+    /// in use, or of the one being made. See ``useRelays(_:)``.
+    private var poolRelays: Set<String> = []
+    
+    /// What kept the saved pairing from being read, when something did: the
+    /// Keychain is not available while the device is locked. While this is
+    /// set, nothing is known about whether a pairing is saved.
+    private var loadFailure: (any Error)?
+    
+    /// Whether ``resume()`` was asked for and could not read the Keychain.
+    /// ``refreshConnections()`` then makes up for it.
+    private var resumeIsOwed = false
 
     /// A request whose response has not arrived yet.
     private struct PendingRequest {
@@ -381,7 +422,7 @@ public class RemoteSignerManager {
     
     /// Asks the signer, once a connection is up, whether it wants the
     /// connection on other relays. See ``switchRelays()``.
-    private var relaySwitchTask: Task<Void, Never>?
+    @ObservationIgnored private var relaySwitchTask: Task<Void, Never>?
     
     /// Set by ``resume()``, which asks the signer nothing: the question about
     /// relays is put when the signer is first heard from.
@@ -389,12 +430,12 @@ public class RemoteSignerManager {
     
     /// Publishes waiting requests again at every ``Retransmission/interval``.
     /// Runs only while there is something to repeat.
-    private var retransmissionTask: Task<Void, Never>?
+    @ObservationIgnored private var retransmissionTask: Task<Void, Never>?
     
     /// The read of the saved pairing that `init` starts. Everything that
     /// depends on the saved pairing waits for it, so that it is read once and
     /// never lands on top of a connection made in the meantime.
-    private var initialLoad: Task<Void, Never>?
+    @ObservationIgnored private var initialLoad: Task<Void, Never>?
     
     /// The limit ``rateLimiter`` was created with, to report in
     /// ``RateLimitExceeded``.
@@ -405,7 +446,7 @@ public class RemoteSignerManager {
     private let clientKeyKey: String
     
     /// Reconnection state.
-    private var reconnectionTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectionTask: Task<Void, Never>?
     private var reconnectionAttempts: Int = 0
     private var isAutoReconnectEnabled: Bool = true
     
@@ -424,6 +465,10 @@ public class RemoteSignerManager {
         guard let namespace, !namespace.isEmpty else { return name }
         return "\(name).\(namespace)"
     }
+    
+    /// A request sent within this many seconds is not sent again on account
+    /// of a relay having come back.
+    private static let recentSendWindow: TimeInterval = 0.5
     
     /// How long `logout()` waits for the signer to acknowledge it. Logging
     /// out does not depend on the answer, so it is not worth a long wait.
@@ -464,6 +509,7 @@ public class RemoteSignerManager {
         initialLoad = Task { [weak self] in
             await self?.loadConnection()
         }
+        followRelayStates()
     }
     
     /// Internal initializer for testing.
@@ -479,6 +525,19 @@ public class RemoteSignerManager {
         self.maxRequestsPerMinute = maxRequestsPerMinute
         self.connectionKey = Self.storageKey("signer_connection", namespace: storageNamespace)
         self.clientKeyKey = Self.storageKey("client_keypair", namespace: storageNamespace)
+        followRelayStates()
+    }
+    
+    deinit {
+        // Each of these waits on something that outlives the manager — a
+        // stream of the pool's, a timer — and would wait there for good.
+        // They are not observed, so a nonisolated deinit may read them.
+        relayStateTask?.cancel()
+        responseListenerTask?.cancel()
+        retransmissionTask?.cancel()
+        reconnectionTask?.cancel()
+        relaySwitchTask?.cancel()
+        initialLoad?.cancel()
     }
     
     // MARK: - Connection Management
@@ -528,15 +587,13 @@ public class RemoteSignerManager {
             let clientKP = try await clientKeyPair(forPairingWith: bunkerURI.signerPubkey)
             self.clientKeyPair = clientKP
             await installAuthenticator(clientKeyPair: clientKP)
+            try await useRelays(bunkerURI.relays)
             
-            // Add relays
-            for relay in bunkerURI.relays {
-                try await relayPool.addRelay(url: relay)
-            }
-            await relayPool.connectAll()
-            
-            // Subscribe to responses before sending connect request
+            // Listening before the relays are dialed: each is asked for the
+            // signer's responses the moment it connects, and the connect
+            // request goes out as soon as one of them has.
             try await subscribeToResponses(signerPubkey: bunkerURI.signerPubkey)
+            await relayPool.connectToAnyRelay()
             
             // Send connect request
             let connectRequest = NIP46.connectRequest(
@@ -677,7 +734,7 @@ public class RemoteSignerManager {
     /// ## Example
     ///
     /// ```swift
-    /// let uri = try signerManager.createNostrConnectURI(...)
+    /// let uri = try signerManager.createNostrConnectURI(relays: ["wss://relay.example.com"])
     /// // Display QR code to user
     /// try await signerManager.waitForConnection(uri: uri, timeout: 120)
     /// // User has connected their signer
@@ -697,20 +754,18 @@ public class RemoteSignerManager {
         
         do {
             await installAuthenticator(clientKeyPair: clientKP)
+            try await useRelays(uri.relays)
             
-            // Add relays
-            for relay in uri.relays {
-                try await relayPool.addRelay(url: relay)
-            }
-            await relayPool.connectAll()
-            
-            // Subscribe for incoming connect responses
+            // Subscribe for incoming connect responses, before the relays
+            // are dialed: the signer may answer through whichever of them
+            // connects first, and that one must already have been asked.
             let filter = Filter(
                 kinds: [EventKind.remoteSigningRequest.rawValue],
                 p: [clientKP.publicKey]
             )
             
             let subscription = try await relayPool.walletSubscribe(filters: [filter], id: nil)
+            await relayPool.connectToAnyRelay()
             
             // Wait for the signer's connect response. The subscription was
             // opened for this wait alone and is closed however it ends, a
@@ -780,6 +835,7 @@ public class RemoteSignerManager {
     public func disconnect() async {
         await initialLoad?.value
         connectionState = .disconnected
+        resumeIsOwed = false
 
         // A reconnection attempt waiting out its backoff must not undo this.
         cancelReconnection()
@@ -876,7 +932,11 @@ public class RemoteSignerManager {
     ///
     /// - Returns: `false` if no pairing is saved.
     /// - Throws: `NIP46.NIP46Error` if the saved pairing cannot be used: its
-    ///   client key is missing, or none of its relays is a valid address.
+    ///   client key is missing, or none of its relays is a valid address. Or
+    ///   the error that kept the Keychain from being read: it is not
+    ///   available while the device is locked, and that says nothing about
+    ///   whether a pairing is saved. ``refreshConnections()`` then resumes
+    ///   once it can be read.
     @discardableResult
     public func resume() async throws -> Bool {
         await initialLoad?.value
@@ -886,7 +946,13 @@ public class RemoteSignerManager {
         if activeConnection == nil {
             await loadConnection()
         }
-        guard let connection = activeConnection else { return false }
+        guard let connection = activeConnection else {
+            // A Keychain that cannot be read is not one with nothing in it.
+            resumeIsOwed = loadFailure != nil
+            if let loadFailure { throw loadFailure }
+            return false
+        }
+        resumeIsOwed = false
         
         // Already up: a pairing in use, or one being made, is left alone.
         if isReadyForRequests, responseSubscription != nil { return true }
@@ -904,13 +970,13 @@ public class RemoteSignerManager {
         
         do {
             await installAuthenticator(clientKeyPair: clientKP)
+            try await useRelays(connection.relays)
             
-            for relay in connection.relays {
-                try await relayPool.addRelay(url: relay)
-            }
-            await relayPool.connectAll()
-            
+            // The first relay to connect is enough to go on, and none at all
+            // does not stand in the way either: the pairing is up, and the
+            // relays go on being dialed.
             try await subscribeToResponses(signerPubkey: connection.signerPubkey)
+            await relayPool.connectToAnyRelay()
             
             connectionState = .connected
             reconnectionAttempts = 0
@@ -940,27 +1006,34 @@ public class RemoteSignerManager {
     /// lets the signer's answer through after the user switched to the
     /// signer app and back.
     ///
-    /// With a saved pairing that is not up — never resumed, or failed — this
-    /// brings it up the way ``resume()`` does.
+    /// With a pairing that ``resume()`` could not bring up — it failed, or
+    /// the Keychain could not be read at the time — this tries again the way
+    /// ``resume()`` does. A pairing that was disconnected stays so.
     public func refreshConnections() async {
         await initialLoad?.value
         
         switch connectionState {
         case .connected, .authRequired, .waitingForSigner, .connecting:
+            let startedAt = Date()
             await relayPool.disconnectAll()
-            await relayPool.connectAll()
+            await relayPool.connectToAnyRelay()
             
             // The pool sends its subscriptions again on a new connection.
             // One that was lost altogether is made anew.
             if isReadyForRequests, responseSubscription == nil, let connection = activeConnection {
                 try? await subscribeToResponses(signerPubkey: connection.signerPubkey)
             }
-            retransmitPendingRequests(sentBefore: Date())
+            // What the relay coming back has already sent again is not sent
+            // a second time.
+            retransmitPendingRequests(sentBefore: startedAt)
             
-        case .disconnected, .failed:
-            // `disconnect()` leaves `.disconnected` on purpose; only a
-            // pairing that failed is picked up again.
-            guard case .failed = connectionState else { return }
+        case .disconnected:
+            // `disconnect()` leaves this state on purpose. Only a pairing
+            // that was asked for and could not be read is picked up.
+            guard resumeIsOwed else { return }
+            _ = try? await resume()
+            
+        case .failed:
             _ = try? await resume()
         }
     }
@@ -974,7 +1047,9 @@ public class RemoteSignerManager {
     /// back whether or not the signer is running — at launch, with a signer
     /// app that may be asleep — use ``resume()``.
     ///
-    /// - Throws: `NIP46.NIP46Error` if no previous connection exists or reconnection fails
+    /// - Throws: `NIP46.NIP46Error` if no previous connection exists or
+    ///   reconnection fails; the Keychain's own error if it could not be read
+    ///   to find out.
     public func reconnect() async throws {
         await initialLoad?.value
         
@@ -984,7 +1059,7 @@ public class RemoteSignerManager {
             await loadConnection()
         }
         guard let connection = activeConnection else {
-            throw NIP46.NIP46Error.signerDisconnected
+            throw loadFailure ?? NIP46.NIP46Error.signerDisconnected
         }
         
         // The stored key is the one the stored pairing was made with. A key
@@ -1004,15 +1079,12 @@ public class RemoteSignerManager {
         
         do {
             await installAuthenticator(clientKeyPair: clientKP)
+            try await useRelays(connection.relays)
             
-            // Reconnect to relays
-            for relay in connection.relays {
-                try await relayPool.addRelay(url: relay)
-            }
-            await relayPool.connectAll()
-            
-            // Re-subscribe to responses
+            // Re-subscribe to responses, then reconnect to relays: the ping
+            // goes out as soon as one of them is up.
             try await subscribeToResponses(signerPubkey: connection.signerPubkey)
+            await relayPool.connectToAnyRelay()
             
             // Verify connection with ping
             let pingResponse = try await sendRequest(
@@ -1053,6 +1125,8 @@ public class RemoteSignerManager {
     /// The connection moves only if at least one of the relays the signer
     /// names can be reached. Otherwise it stays where it works.
     ///
+    /// - Parameter timeout: How long to wait for the signer, when the
+    ///   method's usual timeout from ``requestTimeouts`` is not the right one.
     /// - Returns: Whether the connection moved to a different set of relays.
     /// - Throws: `NIP46.NIP46Error` if the signer could not be asked, does
     ///   not know the method, or named relays none of which can be reached.
@@ -1083,14 +1157,15 @@ public class RemoteSignerManager {
         // The new relays come up before the old ones go, so there is no
         // moment with nowhere to send a request.
         let added = Set(relays).subtracting(connection.relays)
-        for relay in added {
-            try? await relayPool.addRelay(url: relay)
+        for relay in added where (try? await relayPool.addRelay(url: relay)) != nil {
+            poolRelays.insert(relay)
         }
         await relayPool.connectAll()
         
         guard await !relayPool.connectedRelayURLs.isDisjoint(with: relays) else {
             for relay in added {
                 await relayPool.removeRelay(url: relay)
+                poolRelays.remove(relay)
             }
             throw NIP46.NIP46Error.connectionFailed("None of the relays the signer named could be reached")
         }
@@ -1101,6 +1176,7 @@ public class RemoteSignerManager {
         
         for relay in Set(connection.relays).subtracting(relays) {
             await relayPool.removeRelay(url: relay)
+            poolRelays.remove(relay)
         }
         activeConnection?.relays = relays
         await saveConnection()
@@ -1131,13 +1207,74 @@ public class RemoteSignerManager {
         }
     }
     
+    /// Makes the pool hold `relays`, and none the manager added for another
+    /// pairing.
+    ///
+    /// Relays belong to a pairing. Left in the pool, those of an earlier one
+    /// — or of an attempt that came to nothing — would be dialed along with
+    /// the new one's and sent every request meant for the new signer.
+    ///
+    /// A relay that cannot be used is passed over, as long as one can.
+    ///
+    /// - Throws: `NIP46.NIP46Error.connectionFailed` if none of `relays`
+    ///   could be added to the pool.
+    private func useRelays(_ relays: [String]) async throws {
+        for stale in poolRelays.subtracting(relays) {
+            await relayPool.removeRelay(url: stale)
+        }
+        poolRelays.formIntersection(relays)
+        
+        for relay in relays {
+            do {
+                try await relayPool.addRelay(url: relay)
+                poolRelays.insert(relay)
+            } catch {
+                nip46Logger.warning("Not using relay \(relay): \(error.localizedDescription)")
+            }
+        }
+        
+        guard !poolRelays.isEmpty else {
+            throw NIP46.NIP46Error.connectionFailed("None of the pairing's relays can be used")
+        }
+    }
+    
+    /// Keeps ``connectedRelays`` in step with the pool.
+    private func followRelayStates() {
+        relayStateTask = Task { [weak self, relayPool] in
+            for await states in await relayPool.relayStates() {
+                self?.relayStatesChanged(states)
+            }
+        }
+    }
+    
+    private func relayStatesChanged(_ states: [String: RelayPool.ConnectionState]) {
+        let connected = Set(states.lazy.filter { $0.value == .connected }.map(\.key))
+        guard connected != connectedRelays else { return }
+        
+        let hadNone = connectedRelays.isEmpty
+        connectedRelays = connected
+        guard isReadyForRequests else { return }
+        
+        if connected.isEmpty {
+            nip46Logger.warning("No relay of the pairing is connected; they are being dialed again")
+        } else if hadNone {
+            // A relay is back, and the response subscription is on it again.
+            // What was waiting goes out now, not at the next interval —
+            // except what went out a moment ago anyway.
+            retransmitPendingRequests(sentBefore: Date().addingTimeInterval(-Self.recentSendWindow))
+        }
+    }
+    
     // MARK: - Signing Operations
     
     /// Signs an event using the remote signer.
     ///
     /// The signer will add the `id`, `pubkey`, and `sig` fields to the event.
     ///
-    /// - Parameter event: The unsigned event to sign
+    /// - Parameters:
+    ///   - event: The unsigned event to sign
+    ///   - timeout: How long to wait for the signer, when the method's usual
+    ///     timeout from ``requestTimeouts`` is not the right one
     ///
     /// - Returns: The fully signed `NostrEvent`
     ///
@@ -1201,6 +1338,9 @@ public class RemoteSignerManager {
     
     /// Gets the user's public key from the remote signer.
     ///
+    /// - Parameter timeout: How long to wait for the signer, when the
+    ///   method's usual timeout from ``requestTimeouts`` is not the right one.
+    ///
     /// - Returns: The user's public key in hex format
     ///
     /// - Throws: `NIP46.NIP46Error` if the request fails
@@ -1241,6 +1381,9 @@ public class RemoteSignerManager {
     
     /// Pings the remote signer to check connectivity.
     ///
+    /// - Parameter timeout: How long to wait for the signer, when the
+    ///   method's usual timeout from ``requestTimeouts`` is not the right one.
+    ///
     /// - Returns: `true` if the signer responds with "pong"
     ///
     /// - Throws: `NIP46.NIP46Error` if the ping fails
@@ -1266,6 +1409,8 @@ public class RemoteSignerManager {
     /// - Parameters:
     ///   - plaintext: The text to encrypt
     ///   - recipientPubkey: The recipient's public key
+    ///   - timeout: How long to wait for the signer, when the method's usual
+    ///     timeout from ``requestTimeouts`` is not the right one
     ///
     /// - Returns: The encrypted ciphertext
     ///
@@ -1301,6 +1446,8 @@ public class RemoteSignerManager {
     /// - Parameters:
     ///   - ciphertext: The encrypted text
     ///   - senderPubkey: The sender's public key
+    ///   - timeout: How long to wait for the signer, when the method's usual
+    ///     timeout from ``requestTimeouts`` is not the right one
     ///
     /// - Returns: The decrypted plaintext
     ///
@@ -1336,6 +1483,8 @@ public class RemoteSignerManager {
     /// - Parameters:
     ///   - plaintext: The text to encrypt
     ///   - recipientPubkey: The recipient's public key
+    ///   - timeout: How long to wait for the signer, when the method's usual
+    ///     timeout from ``requestTimeouts`` is not the right one
     ///
     /// - Returns: The encrypted ciphertext
     ///
@@ -1371,6 +1520,8 @@ public class RemoteSignerManager {
     /// - Parameters:
     ///   - ciphertext: The encrypted text
     ///   - senderPubkey: The sender's public key
+    ///   - timeout: How long to wait for the signer, when the method's usual
+    ///     timeout from ``requestTimeouts`` is not the right one
     ///
     /// - Returns: The decrypted plaintext
     ///
@@ -1418,11 +1569,15 @@ public class RemoteSignerManager {
         reconnectionAttempts = 0
     }
     
-    /// Called when connection is lost to trigger automatic reconnection.
+    /// Gives the connection up for lost: fails every request that is
+    /// waiting, and sets about connecting again from the start.
     ///
-    /// Also invoked internally when the standing response subscription's
-    /// stream terminates, so reconnection is automatic — apps don't need to
-    /// detect drops themselves.
+    /// There is rarely a reason to call this. A relay that drops is dialed
+    /// again without it, the response subscription is put back on it, and
+    /// requests that are waiting go on waiting — see ``connectedRelays``.
+    /// It is for a transport that has been torn down altogether, which is
+    /// also when the manager calls it itself: when the stream of the
+    /// signer's responses ends.
     public func handleConnectionLost() {
         guard case .connected = connectionState else { return }
 
@@ -1726,7 +1881,13 @@ public class RemoteSignerManager {
             // again once they are up. A relay that took the event and said no
             // is another matter: it would say no to the repeat as well.
             let wasRejected = results.contains(where: \.wasRejectedByRelay)
-            if !wasRejected, self?.willBeRepeated(requestID) == true { return }
+            if !wasRejected, self?.willBeRepeated(requestID) == true {
+                // It reached nobody, so it has not really been sent: it goes
+                // out at the first chance — a relay coming back, the next
+                // round of repeats — and not a full interval from now.
+                self?.pendingRequests[requestID]?.lastSentAt = .distantPast
+                return
+            }
 
             // Say why, when a relay gave its reason for refusing.
             let refusal = results.lazy.compactMap(\.message).first.map { ": \($0)" } ?? ""
@@ -1920,18 +2081,29 @@ public class RemoteSignerManager {
     }
     
     private func loadConnection() async {
+        let saved: Data?
         do {
-            let data = try await keychain.load(key: connectionKey)
-            let connection = try JSONDecoder().decode(SignerConnection.self, from: data)
-            activeConnection = connection
-            userPublicKey = connection.userPubkey
-            
-            // Try to load client keypair
-            if let clientKP = try? await loadClientKeyPair() {
-                self.clientKeyPair = clientKP
-            }
+            saved = try await keychain.loadIfPresent(key: connectionKey)
         } catch {
-            // No saved connection
+            // The Keychain could not be read: the device is locked, say.
+            // That is not the same as there being no pairing.
+            loadFailure = error
+            nip46Logger.warning("The saved pairing could not be read, and will be read again")
+            return
+        }
+        loadFailure = nil
+        
+        guard let saved else { return }
+        guard let connection = try? JSONDecoder().decode(SignerConnection.self, from: saved) else {
+            nip46Logger.error("The saved pairing could not be decoded")
+            return
+        }
+        activeConnection = connection
+        userPublicKey = connection.userPubkey
+        
+        // Try to load client keypair
+        if let clientKP = try? await loadClientKeyPair() {
+            self.clientKeyPair = clientKP
         }
     }
     

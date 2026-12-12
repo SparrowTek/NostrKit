@@ -60,6 +60,7 @@ actor NIP46RelayBus: WalletRelayPool {
     /// Makes `url` a relay that can be added but never connects.
     func makeUnreachable(_ url: String) {
         unreachableRelays.insert(url)
+        announceStates()
     }
 
     /// The relays the bus has been asked to add.
@@ -67,26 +68,81 @@ actor NIP46RelayBus: WalletRelayPool {
 
     func addRelay(url: String) async throws {
         relays.insert(url)
+        announceStates()
     }
 
     func removeRelay(url: String) async {
         relays.remove(url)
+        announceStates()
     }
 
     func connectAll() async {
         if holdsConnections {
             connected = connected || connectsBeforeHolding
+            announceStates()
             await withCheckedContinuation { heldConnects.append($0) }
         }
         connected = true
+        announceStates()
     }
 
+    /// As the real pool does it: the connections go, and the subscriptions
+    /// stay — their streams stay open, and they are served again when the
+    /// relays are connected again.
     func disconnectAll() async {
         connected = false
-        for subscription in subscriptions.values {
-            subscription.continuation.finish()
+        announceStates()
+    }
+
+    // MARK: - Connection states
+
+    private typealias RelayStates = [String: NostrKit.RelayPool.ConnectionState]
+
+    private var stateObservers: [UUID: AsyncStream<RelayStates>.Continuation] = [:]
+    private var announcedStates: RelayStates = [:]
+
+    func relayStates() -> AsyncStream<[String: NostrKit.RelayPool.ConnectionState]> {
+        let (stream, continuation) = AsyncStream.makeStream(of: RelayStates.self)
+        let id = UUID()
+        stateObservers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.forgetStateObserver(id) }
         }
-        subscriptions.removeAll()
+        continuation.yield(announcedStates)
+        return stream
+    }
+
+    private func forgetStateObserver(_ id: UUID) {
+        stateObservers[id] = nil
+    }
+
+    private func announceStates() {
+        let up = connectedRelayURLs
+        let states = RelayStates(uniqueKeysWithValues: relays.map { ($0, up.contains($0) ? .connected : .disconnected) })
+        guard states != announcedStates else { return }
+        announcedStates = states
+        for observer in stateObservers.values {
+            observer.yield(states)
+        }
+    }
+
+    // MARK: - Stored events
+
+    private var stored: [NostrEvent] = []
+
+    /// Has the bus keep `event`, as a relay keeps what is not ephemeral: a
+    /// wallet's info event, say.
+    func store(_ event: NostrEvent) {
+        stored.append(event)
+    }
+
+    /// How many times the bus has been asked for what it has stored.
+    private(set) var storedEventsRequestCount = 0
+
+    func storedEvents(matching filters: [Filter], timeout: TimeInterval) async throws -> [NostrEvent] {
+        storedEventsRequestCount += 1
+        guard connected else { return [] }
+        return stored.filter { matches($0, filters: filters) }
     }
 
     func publish(
@@ -96,6 +152,9 @@ actor NIP46RelayBus: WalletRelayPool {
         guard !publishShouldFail else {
             return [NostrKit.RelayPool.PublishResult(relay: "wss://bus.test", success: false, message: "forced failure", error: nil)]
         }
+        // Nothing connected, nothing to publish to: the real pool comes back
+        // with no results at all.
+        guard connected else { return [] }
         if let heldRecipient, event.tags.contains(["p", heldRecipient]) {
             await withCheckedContinuation { heldPublishes.append($0) }
         }
@@ -190,6 +249,8 @@ actor NIP46RelayBus: WalletRelayPool {
     // MARK: - Matching
 
     private func deliver(_ event: NostrEvent) {
+        // What passes while nobody is connected is heard by nobody.
+        guard connected else { return }
         for subscription in subscriptions.values where matches(event, filters: subscription.filters) {
             subscription.continuation.yield(event)
         }

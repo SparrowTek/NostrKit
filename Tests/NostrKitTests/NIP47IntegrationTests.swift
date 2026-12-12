@@ -192,51 +192,6 @@ struct NIP47IntegrationTests {
         }
     }
 
-    @Test("multiPayInvoice returns partial results at the deadline instead of hanging")
-    func testMultiPayPartialResponses() async throws {
-        let walletKeyPair = try KeyPair.generate()
-        let clientKeyPair = try KeyPair.generate()
-
-        let mockPool = MockRelayPool()
-        let storage = InMemoryWalletStorage()
-
-        // The wallet answers only ONE of the two invoices in the batch.
-        await mockPool.setResponseFactory { request in
-            guard request.kind == EventKind.nwcRequest.rawValue else { return nil }
-            return try? NostrEvent.nwcResponse(
-                requestId: request.id,
-                resultType: "multi_pay_invoice",
-                result: ["preimage": AnyCodable("aaaa")],
-                clientPubkey: clientKeyPair.publicKey,
-                walletSecret: walletKeyPair.privateKey,
-                encryption: .nip44
-            )
-        }
-
-        let connection = makeConnections(walletPubkey: walletKeyPair.publicKey, clientSecret: clientKeyPair.privateKey)
-        let manager = WalletConnectManager(
-            relayPool: mockPool,
-            keychain: storage,
-            seedConnections: [connection],
-            activeConnectionId: connection.id,
-            maxRequestsPerMinute: 10
-        )
-        manager.batchResponseTimeoutNanoseconds = 300_000_000 // 0.3s deadline for the test
-
-        try await manager.reconnect()
-
-        let start = Date()
-        let results = try await manager.multiPayInvoice([
-            WalletConnectManager.BatchInvoice(id: "a", invoice: "lnbc1"),
-            WalletConnectManager.BatchInvoice(id: "b", invoice: "lnbc2")
-        ])
-        let elapsed = Date().timeIntervalSince(start)
-
-        #expect(results.count == 1, "The one response that arrived must be surfaced")
-        #expect(results.first?.isSuccess == true)
-        #expect(elapsed < 5.0, "Batch collection must end at the deadline, not hang")
-    }
-
     @Test("Notification subscription listens to exactly one kind and doesn't leak on reconnect")
     func testNotificationSubscriptionKindAndNoLeak() async throws {
         let walletKeyPair = try KeyPair.generate()
@@ -637,9 +592,10 @@ struct NIP47IntegrationTests {
         let (manager, mockPool) = try await makeManager(answeringBalanceWith: "21000")
         await mockPool.setPublishFailure(true)
 
+        // Nothing happened, and the error says so: it is safe to ask again.
         let clock = ContinuousClock()
         let started = clock.now
-        await #expect(throws: NWCError.self) {
+        await #expect(throws: WalletConnectManager.RequestFailure.notSent) {
             _ = try await manager.getBalance()
         }
         #expect(clock.now - started < .seconds(5))

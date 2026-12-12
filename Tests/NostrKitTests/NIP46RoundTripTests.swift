@@ -10,6 +10,7 @@
 
 import Testing
 import Foundation
+import Security
 import CoreNostr
 @testable import NostrKit
 
@@ -19,12 +20,25 @@ struct NIP46RoundTripTests {
 
     actor InMemoryWalletStorage: WalletStorage {
         private var store: [String: Data] = [:]
+        private var isLocked = false
+
+        /// Makes the storage refuse to be read or written, as the Keychain
+        /// does while the device is locked. What it holds stays in it.
+        func lock() {
+            isLocked = true
+        }
+
+        func unlock() {
+            isLocked = false
+        }
 
         func store(_ data: Data, forKey key: String) async throws {
+            try ensureUnlocked()
             store[key] = data
         }
 
         func load(key: String) async throws -> Data {
+            try ensureUnlocked()
             guard let data = store[key] else {
                 throw NostrError.notFound(resource: key)
             }
@@ -32,11 +46,18 @@ struct NIP46RoundTripTests {
         }
 
         func remove(key: String) async throws {
+            try ensureUnlocked()
             store.removeValue(forKey: key)
         }
 
         /// The keys something is stored under.
         var storedKeys: Set<String> { Set(store.keys) }
+
+        private func ensureUnlocked() throws {
+            guard !isLocked else {
+                throw KeychainWrapper.KeychainError.unhandledError(status: errSecInteractionNotAllowed)
+            }
+        }
     }
 
     struct Harness {
@@ -274,28 +295,123 @@ struct NIP46RoundTripTests {
         #expect(harness.manager.userPublicKey == nil)
     }
 
-    @Test("requests fail fast when the connection drops, and reconnect() restores service")
+    @Test("when the relays drop the pairing stays up and says so, and carries on by itself when they are back")
+    func relayLossIsReportedAndRecoveredFrom() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        #expect(await eventually { await MainActor.run { harness.manager.hasRelayConnection } })
+        #expect(harness.manager.connectedRelays == ["wss://bus.test"])
+
+        // The relays go away under the manager. Nothing it holds comes to an
+        // end: a pool keeps its subscriptions for when the relays return.
+        await harness.bus.disconnectAll()
+        #expect(await eventually { await MainActor.run { !harness.manager.hasRelayConnection } })
+        #expect(harness.manager.connectedRelays.isEmpty)
+        #expect(harness.manager.connectionState == .connected)
+
+        // A request made now has nowhere to go, and says so at once rather
+        // than after its timeout.
+        let clock = ContinuousClock()
+        let asked = clock.now
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await harness.manager.ping()
+        }
+        #expect(clock.now - asked < .seconds(5))
+        #expect(harness.manager.connectionState == .connected)
+
+        // The relays come back, and so does service. Nobody called reconnect().
+        await harness.bus.connectAll()
+        #expect(await eventually { await MainActor.run { harness.manager.hasRelayConnection } })
+        #expect(try await harness.manager.ping())
+        #expect(harness.manager.connectionState == .connected)
+    }
+
+    @Test("a request made while the relays were away goes out the moment one is back, long before its next repeat is due")
+    func waitingRequestIsSentWhenARelayReturns() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        // Repeats are far apart. What gets the request out below is the
+        // relay coming back.
+        harness.manager.retransmission = .every(30)
+
+        await harness.bus.disconnectAll()
+        #expect(await eventually { await MainActor.run { !harness.manager.hasRelayConnection } })
+
+        let manager = harness.manager
+        let asking = Task { try await manager.getPublicKey() }
+        #expect(await eventually { await MainActor.run { manager.pendingRequestCount == 1 } })
+        // It reached nobody, and is still waiting.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(manager.pendingRequestCount == 1)
+
+        let clock = ContinuousClock()
+        let reconnected = clock.now
+        await harness.bus.connectAll()
+
+        #expect(try await asking.value == harness.userKeyPair.publicKey)
+        #expect(clock.now - reconnected < .seconds(5))
+    }
+
+    @Test("a request that was delivered is not sent a second time just because a relay came back")
+    func deliveredRequestIsNotRepeatedOnReconnect() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        harness.manager.retransmission = .every(30)
+        // The signer goes quiet, so the request stays unanswered.
+        await harness.signer.stop()
+        await harness.bus.connectAll()
+        #expect(await eventually { await MainActor.run { harness.manager.hasRelayConnection } })
+
+        let manager = harness.manager
+        let asking = Task { try await manager.getPublicKey(timeout: 20) }
+        #expect(await eventually { await MainActor.run { manager.pendingRequestCount == 1 } })
+        let sent = await harness.bus.published.count
+
+        // A blip, straight after the request went out.
+        await harness.bus.disconnectAll()
+        await harness.bus.connectAll()
+        #expect(await eventually { await MainActor.run { manager.hasRelayConnection } })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await harness.bus.published.count == sent)
+
+        // Well after it went out, a relay coming back is a reason to say it again.
+        try await Task.sleep(for: .milliseconds(500))
+        await harness.bus.disconnectAll()
+        #expect(await eventually { await MainActor.run { !manager.hasRelayConnection } })
+        await harness.bus.connectAll()
+        #expect(await eventually { await harness.bus.published.count == sent + 1 })
+
+        asking.cancel()
+        _ = try? await asking.value
+    }
+
+    @Test("handleConnectionLost() fails what is waiting, and reconnect() restores service")
     func reconnectRestoresService() async throws {
         let harness = try await makeHarness()
         try await connect(harness)
         #expect(harness.manager.connectionState == .connected)
 
-        // Tear the transport down under the manager. The standing response
-        // subscription's stream finishes → connection-lost handling runs.
-        await harness.bus.disconnectAll()
-        #expect(await eventually {
-            await MainActor.run { harness.manager.connectionState != .connected }
-        })
-
-        // Reconnect and verify service is restored end-to-end. Wait for the
-        // signer's consume loop to re-subscribe first — the bus retains no
-        // backlog, so a ping published before the signer listens again is
-        // gone forever (as on a real relay without stored ephemeral events).
+        // The signer says nothing, so a request stays waiting.
+        await harness.signer.stop()
         await harness.bus.connectAll()
-        #expect(await eventually { await harness.bus.subscriptionCount >= 1 })
-        try await harness.manager.reconnect()
-        #expect(harness.manager.connectionState == .connected)
-        #expect(try await harness.manager.ping())
+        let manager = harness.manager
+        let asking = Task { try await manager.getPublicKey(timeout: 20) }
+        #expect(await eventually { await MainActor.run { manager.pendingRequestCount == 1 } })
+
+        // The app gives the connection up for lost.
+        manager.handleConnectionLost()
+        #expect(manager.connectionState == .disconnected)
+        await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await asking.value
+        }
+        #expect(manager.pendingRequestCount == 0)
+
+        // Reconnect and verify service is restored end-to-end.
+        try await harness.signer.start()
+        #expect(await eventually { await harness.bus.subscriptionCount >= 2 })
+        try await manager.reconnect()
+        #expect(manager.connectionState == .connected)
+        #expect(try await manager.ping())
     }
 
     @Test("a reconnect the app made itself is not followed by the one that was scheduled when the connection dropped")
@@ -303,15 +419,12 @@ struct NIP46RoundTripTests {
         let harness = try await makeHarness()
         try await connect(harness)
 
-        // The drop schedules an automatic attempt, about a second out.
-        await harness.bus.disconnectAll()
-        #expect(await eventually {
-            await MainActor.run { harness.manager.connectionState != .connected }
-        })
+        // Giving the connection up schedules an automatic attempt, about a
+        // second out.
+        harness.manager.handleConnectionLost()
+        #expect(harness.manager.connectionState == .disconnected)
 
         // The app gets there first.
-        await harness.bus.connectAll()
-        #expect(await eventually { await harness.bus.subscriptionCount >= 1 })
         try await harness.manager.reconnect()
         #expect(harness.manager.connectionState == .connected)
 

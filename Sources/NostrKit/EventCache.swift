@@ -23,7 +23,7 @@ import CoreNostr
 /// }
 /// 
 /// // Query events
-/// let textNotes = await cache.query(filter: Filter(kinds: [.textNote], limit: 50))
+/// let textNotes = await cache.query(filter: Filter(kinds: [1], limit: 50))
 /// ```
 public actor EventCache {
     

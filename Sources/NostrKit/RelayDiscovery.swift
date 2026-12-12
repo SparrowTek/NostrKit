@@ -1,13 +1,17 @@
 import Foundation
 import CoreNostr
 
-/// Discovers relays through various mechanisms including NIP-65 relay lists and hardcoded bootstrap relays
+/// Finds the relays to talk to: the ones people say they use (NIP-65), and a
+/// few well-known ones to start from.
 ///
-/// RelayDiscovery provides multiple strategies for finding relays:
-/// - NIP-65 relay list metadata from user profiles
-/// - Bootstrap relays for initial connections
-/// - Relay recommendations from connected relays
-/// - DNS-based relay discovery
+/// - ``discoverRelaysForUser(pubkey:using:)`` reads one person's relay list.
+/// - ``discoverRelaysFromUsers(pubkeys:using:)`` and
+///   ``discoverRelaysFromFollows(userPubkey:using:)`` read many, and order
+///   the relays by how many of those people use them.
+/// - ``bootstrapRelays`` are where to ask when nothing is known yet.
+///
+/// Relay lists that were read are remembered for as long as the instance
+/// lives; ``clearCache()`` forgets them.
 ///
 /// ## Example
 /// ```swift
@@ -17,7 +21,7 @@ import CoreNostr
 /// let userRelays = try await discovery.discoverRelaysForUser(pubkey: userPubkey, using: relayPool)
 /// 
 /// // Get bootstrap relays for initial connection
-/// let bootstrapRelays = discovery.bootstrapRelays
+/// let bootstrapRelays = await discovery.bootstrapRelays
 /// ```
 public actor RelayDiscovery {
     
@@ -30,6 +34,23 @@ public actor RelayDiscovery {
         public let metadata: RelayPool.RelayMetadata
         public let discoveredAt: Date
         public let recommendedBy: [String]? // Public keys that recommend this relay
+        
+        /// Describes a relay, for example one the person typed in
+        /// (`source: .manual`), to hand to
+        /// ``RelayPool/addDiscoveredRelays(_:limit:)``.
+        public init(
+            url: String,
+            source: DiscoverySource,
+            metadata: RelayPool.RelayMetadata = RelayPool.RelayMetadata(),
+            discoveredAt: Date = Date(),
+            recommendedBy: [String]? = nil
+        ) {
+            self.url = url
+            self.source = source
+            self.metadata = metadata
+            self.discoveredAt = discoveredAt
+            self.recommendedBy = recommendedBy
+        }
     }
     
     /// Source of relay discovery
@@ -87,6 +108,9 @@ public actor RelayDiscovery {
     
     /// Cache of user relay lists (NIP-65)
     private var userRelayLists: [String: RelayListMetadata] = [:]
+    
+    /// Creates a discovery that knows nothing yet.
+    public init() {}
     
     // MARK: - Public Methods
     

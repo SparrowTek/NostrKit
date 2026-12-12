@@ -1,634 +1,234 @@
 # Handling Payment Errors
 
-Implement robust error handling for Lightning payment operations in your NWC integration.
+Tell a payment that failed from one whose outcome is not known, and never pay twice.
 
 ## Overview
 
-Payment operations can fail for many reasons: insufficient balance, expired invoices, network issues, or wallet service problems. This guide shows you how to handle these errors gracefully and provide a good user experience.
+A request to a wallet can end in three ways that are not success, and they call for different things:
 
-## NWC Error Types
+- **The wallet said no.** It answered with an error: not enough funds, no route, not allowed. The call throws an ``NWCError``. Nothing was paid.
+- **The wallet said nothing.** No answer arrived. The call throws a ``WalletConnectManager/RequestFailure``, and unless that is ``WalletConnectManager/RequestFailure/notSent``, the wallet may have carried the request out all the same.
+- **The call was cancelled.** It throws `CancellationError`. A request that had not gone out by then is not sent; one that had may have been carried out.
 
-### NWCError Structure
+The second is where money is lost. A payment that timed out is not a payment that failed, and an app that offers "Try Again" on a timeout will, sooner or later, pay an invoice twice.
 
-All NWC errors conform to a standard structure:
+## When the Wallet Says No
+
+### NWCError
 
 ```swift
-public struct NWCError: Error, Codable {
+public struct NWCError: Error {
     public let code: NWCErrorCode
     public let message: String
 }
-
-public enum NWCErrorCode: String, Codable {
-    case rateLimited = "RATE_LIMITED"
-    case notImplemented = "NOT_IMPLEMENTED"
-    case insufficientBalance = "INSUFFICIENT_BALANCE"
-    case quotaExceeded = "QUOTA_EXCEEDED"
-    case restricted = "RESTRICTED"
-    case unauthorized = "UNAUTHORIZED"
-    case internal = "INTERNAL"
-    case paymentFailed = "PAYMENT_FAILED"
-    case notFound = "NOT_FOUND"
-    case other = "OTHER"
-}
 ```
 
-### Common Error Scenarios
+| Code | Cause | What to do |
+|------|-------|------------|
+| `insufficientBalance` | The wallet lacks the funds | Say so; offer a way to add funds |
+| `quotaExceeded` | The connection's budget is used up | Show the budget and when it renews: ``WalletConnectManager/getBudget()`` |
+| `paymentFailed` | No route, invoice expired or already paid | Show the wallet's message; a new invoice may be needed |
+| `rateLimited` | Too many requests, by the wallet's count or the manager's own | Wait before asking again |
+| `restricted`, `unauthorized` | The connection may not do this, or is no longer valid | Have the user check the connection in the wallet, or pair again |
+| `notImplemented` | The wallet does not support the method | Hide the feature: ``WalletConnectManager/supportsMethod(_:)`` |
+| `notFound` | No such invoice or payment | For a lookup after a silence: the payment was not made |
+| `unsupportedEncryption` | The wallet and the library share no encryption scheme | Nothing to retry |
+| `internalError`, `other`, `unknown` | The wallet's own trouble | Show the message |
 
-| Error Code | Cause | Recovery |
-|------------|-------|----------|
-| `insufficientBalance` | Wallet lacks funds | Prompt user to add funds |
-| `rateLimited` | Too many requests | Wait and retry with backoff |
-| `paymentFailed` | Route not found, invoice issue | Check invoice, retry later |
-| `unauthorized` | Invalid secret or connection | Reconnect wallet |
-| `notImplemented` | Wallet doesn't support method | Use alternative or inform user |
-| `quotaExceeded` | Daily/monthly limit reached | Wait for reset or upgrade |
+The manager throws `NWCError` itself in a few cases: `unauthorized` when no wallet is in use, `notImplemented` when the wallet has said it cannot do what is asked, `rateLimited` when your app exceeds the manager's own limit, and `other` for an answer it cannot make sense of.
 
-## Basic Error Handling
+## When the Wallet Says Nothing
 
-### Try-Catch Pattern
+### RequestFailure
+
+| Case | What happened | `isOutcomeUnknown` |
+|------|---------------|--------------------|
+| ``WalletConnectManager/RequestFailure/notSent`` | No relay took the request. The wallet has not seen it | `false` — safe to ask again |
+| ``WalletConnectManager/RequestFailure/timedOut`` | The request went out and no answer came within ``WalletConnectManager/requestTimeout`` | `true` |
+| ``WalletConnectManager/RequestFailure/connectionLost`` | The relays dropped while the answer was awaited, or the wallet was disconnected or switched. The answer may have passed meanwhile: relays do not keep answers for later | `true` |
+
+Requests carry their timeout as an expiration, so a wallet that honours it will not start on a payment after your app has stopped waiting. That narrows the window; it does not close it. A payment the wallet began in time can still succeed after the answer was missed.
+
+### Handling All Three
 
 ```swift
-func makePayment(_ invoice: String) async {
+enum PaymentOutcome {
+    case paid(WalletConnectManager.PaymentResult)
+    case refused(NWCError)
+    case notAttempted
+    case unknown
+}
+
+func pay(_ invoice: String) async -> PaymentOutcome {
     do {
-        let result = try await walletManager.payInvoice(invoice)
-        showSuccess(preimage: result.preimage)
+        return .paid(try await walletManager.payInvoice(invoice))
     } catch let error as NWCError {
-        handleNWCError(error)
+        return .refused(error)
+    } catch WalletConnectManager.RequestFailure.notSent {
+        return .notAttempted
+    } catch is WalletConnectManager.RequestFailure {
+        return .unknown
     } catch {
-        handleGenericError(error)
-    }
-}
-
-func handleNWCError(_ error: NWCError) {
-    switch error.code {
-    case .insufficientBalance:
-        showAlert(
-            title: "Insufficient Balance",
-            message: "Your wallet doesn't have enough funds for this payment.",
-            action: "Add Funds"
-        )
-        
-    case .rateLimited:
-        showAlert(
-            title: "Too Many Requests",
-            message: "Please wait a moment before trying again.",
-            action: "OK"
-        )
-        
-    case .paymentFailed:
-        showAlert(
-            title: "Payment Failed",
-            message: error.message,
-            action: "Try Again"
-        )
-        
-    case .unauthorized:
-        showAlert(
-            title: "Connection Lost",
-            message: "Please reconnect your wallet.",
-            action: "Reconnect"
-        )
-        
-    case .notImplemented:
-        showAlert(
-            title: "Not Supported",
-            message: "Your wallet doesn't support this feature.",
-            action: "OK"
-        )
-        
-    default:
-        showAlert(
-            title: "Error",
-            message: error.message,
-            action: "OK"
-        )
+        // Cancelled. Whether the request had gone out is not known here.
+        return .unknown
     }
 }
 ```
 
-## Advanced Error Handling
+## Never Pay Twice
 
-### Error Recovery Coordinator
+### Find Out What Happened
 
-Create a reusable error handler with recovery actions:
+A payment is identified by its payment hash, which the invoice states. Ask the wallet about it:
 
 ```swift
-@MainActor
-class PaymentErrorHandler: ObservableObject {
-    @Published var currentError: PaymentError?
-    @Published var isRecovering = false
-    
-    private let walletManager: WalletConnectManager
-    
-    init(walletManager: WalletConnectManager) {
-        self.walletManager = walletManager
-    }
-    
-    func handle(_ error: Error) {
-        if let nwcError = error as? NWCError {
-            currentError = PaymentError(from: nwcError)
-        } else if error is CancellationError {
-            currentError = .cancelled
-        } else {
-            currentError = .network(error.localizedDescription)
-        }
-    }
-    
-    func attemptRecovery() async -> Bool {
-        guard let error = currentError else { return false }
-        
-        isRecovering = true
-        defer { isRecovering = false }
-        
-        switch error {
-        case .connectionLost:
-            return await recoverConnection()
-        case .rateLimited:
-            return await waitForRateLimit()
-        default:
-            return false
-        }
-    }
-    
-    private func recoverConnection() async -> Bool {
-        do {
-            try await walletManager.reconnect()
-            currentError = nil
-            return true
-        } catch {
-            return false
-        }
-    }
-    
-    private func waitForRateLimit() async -> Bool {
-        try? await Task.sleep(nanoseconds: 60_000_000_000) // 60 seconds
-        currentError = nil
-        return true
-    }
+enum PaymentStatus {
+    case paid(preimage: String?)
+    case notPaid
+    case inFlight
+    case stillUnknown
 }
 
-enum PaymentError: Identifiable {
-    case insufficientBalance(required: Int64?, available: Int64?)
-    case rateLimited
-    case paymentFailed(String)
-    case connectionLost
-    case invoiceExpired
-    case network(String)
-    case cancelled
-    case unknown(String)
-    
-    var id: String {
-        switch self {
-        case .insufficientBalance: return "insufficient"
-        case .rateLimited: return "rate_limited"
-        case .paymentFailed: return "payment_failed"
-        case .connectionLost: return "connection_lost"
-        case .invoiceExpired: return "invoice_expired"
-        case .network: return "network"
-        case .cancelled: return "cancelled"
-        case .unknown: return "unknown"
-        }
-    }
-    
-    init(from nwcError: NWCError) {
-        switch nwcError.code {
-        case .insufficientBalance:
-            self = .insufficientBalance(required: nil, available: nil)
-        case .rateLimited:
-            self = .rateLimited
-        case .paymentFailed:
-            self = .paymentFailed(nwcError.message)
-        case .unauthorized:
-            self = .connectionLost
+func status(of invoice: String) async -> PaymentStatus {
+    do {
+        let paymentHash = try Bolt11Invoice(invoice).paymentHash
+        let payment = try await walletManager.lookupInvoice(paymentHash: paymentHash)
+
+        switch payment.state {
+        case .settled:
+            return .paid(preimage: payment.preimage)
+        case .failed, .expired:
+            return .notPaid
+        case .pending:
+            return .inFlight
         default:
-            self = .unknown(nwcError.message)
+            // Older wallets leave the state out. A preimage is proof of payment.
+            return payment.preimage == nil ? .stillUnknown : .paid(preimage: payment.preimage)
         }
+    } catch let error as NWCError where error.code == .notFound {
+        // The wallet has no record of it: the request never reached it.
+        return .notPaid
+    } catch {
+        return .stillUnknown
     }
-    
-    var title: String {
-        switch self {
-        case .insufficientBalance: return "Insufficient Balance"
-        case .rateLimited: return "Please Wait"
-        case .paymentFailed: return "Payment Failed"
-        case .connectionLost: return "Connection Lost"
-        case .invoiceExpired: return "Invoice Expired"
-        case .network: return "Network Error"
-        case .cancelled: return "Cancelled"
-        case .unknown: return "Error"
-        }
+}
+```
+
+Only `.notPaid` makes it safe to pay again. For `.inFlight` and `.stillUnknown`, show the payment as pending and check again later — when the app next comes to the front, or when a `payment_sent` notification arrives on ``WalletConnectManager/events``.
+
+Wallets that do not support `lookup_invoice` leave ``WalletConnectManager/listTransactions(from:until:limit:offset:unpaid:type:)``: look for the payment hash among the outgoing transactions. With neither, there is no way to know from the app, and the honest thing is to say so and send the user to their wallet.
+
+### Retry Only What Did Not Happen
+
+```swift
+func payOnce(_ invoice: String) async throws -> WalletConnectManager.PaymentResult {
+    do {
+        return try await walletManager.payInvoice(invoice)
+    } catch WalletConnectManager.RequestFailure.notSent {
+        // Nothing left the device. One more attempt is safe.
+        return try await walletManager.payInvoice(invoice)
     }
-    
+}
+```
+
+Do not retry in a loop on `paymentFailed` either. The wallet has already tried the routes it knows, and an invoice that failed for being expired or paid will fail the same way again.
+
+## Batch Payments
+
+``WalletConnectManager/multiPayInvoice(_:)`` and ``WalletConnectManager/multiPayKeysend(_:)`` return one ``WalletConnectManager/BatchPaymentResult`` for each payment, in the order the payments were given. Each has exactly one of three things:
+
+```swift
+for result in try await walletManager.multiPayInvoice(invoices) {
+    if let payment = result.result {
+        markPaid(result.id, preimage: payment.preimage)
+    } else if let error = result.error {
+        markFailed(result.id, reason: error.message)
+    } else if result.isOutcomeUnknown {
+        // The wallet said nothing about this one. Look it up.
+        markPending(result.id)
+    }
+}
+```
+
+The call throws only when nothing was paid: the wallet refused the whole request, or no relay took it. If it is cancelled, payments may have been made by then.
+
+## Checking Before Paying
+
+Most refusals can be seen coming. None of these checks replaces handling the errors — the wallet has the last word — but they turn a failure into a message the user can act on.
+
+```swift
+enum PaymentProblem: Error {
+    case invoiceExpired
+    case notSupported
+    case amountNeeded
+    case insufficientBalance(needed: Int64, available: Int64)
+    case overBudget(needed: Int64, remaining: Int64, renewsAt: Date?)
+}
+
+@MainActor
+func check(_ invoiceString: String) async throws {
+    let invoice = try Bolt11Invoice(invoiceString)
+
+    guard !invoice.isExpired() else {
+        throw PaymentProblem.invoiceExpired
+    }
+    guard walletManager.supportsMethod(.payInvoice) else {
+        throw PaymentProblem.notSupported
+    }
+    guard let amount = invoice.amountMillisats else {
+        // An invoice without an amount needs one from the user.
+        throw PaymentProblem.amountNeeded
+    }
+
+    if let balance = walletManager.balance, amount > balance {
+        throw PaymentProblem.insufficientBalance(needed: amount, available: balance)
+    }
+    if walletManager.supportsMethod(.getBudget),
+       let budget = try? await walletManager.getBudget(),
+       amount > budget.remaining {
+        throw PaymentProblem.overBudget(needed: amount, remaining: budget.remaining, renewsAt: budget.renewsAt)
+    }
+}
+```
+
+There is no need to check ``WalletConnectManager/connectionState`` here. A request sets the session up if there is none and waits for a relay if none is connected; if the wallet cannot be reached it throws ``WalletConnectManager/RequestFailure/notSent``, which is the one failure that is always safe.
+
+## Telling the User
+
+Say what happened in the user's terms, and never more than is known:
+
+```swift
+extension PaymentOutcome {
     var message: String {
         switch self {
-        case .insufficientBalance(let required, let available):
-            if let req = required, let avail = available {
-                return "Need \(req / 1000) sats, have \(avail / 1000) sats"
-            }
-            return "Your wallet doesn't have enough funds"
-        case .rateLimited:
-            return "Too many requests. Please wait a moment."
-        case .paymentFailed(let msg):
-            return msg
-        case .connectionLost:
-            return "Lost connection to wallet. Please reconnect."
-        case .invoiceExpired:
-            return "This invoice has expired. Request a new one."
-        case .network(let msg):
-            return msg
-        case .cancelled:
-            return "Payment was cancelled"
-        case .unknown(let msg):
-            return msg
-        }
-    }
-    
-    var isRecoverable: Bool {
-        switch self {
-        case .rateLimited, .connectionLost, .network:
-            return true
-        case .invoiceExpired, .cancelled:
-            return false
-        default:
-            return true
-        }
-    }
-    
-    var recoveryAction: String? {
-        switch self {
-        case .insufficientBalance:
-            return "Add Funds"
-        case .rateLimited:
-            return "Wait"
-        case .connectionLost:
-            return "Reconnect"
-        case .network:
-            return "Retry"
-        case .paymentFailed:
-            return "Try Again"
-        default:
-            return nil
-        }
-    }
-}
-```
-
-### Error Display View
-
-```swift
-struct PaymentErrorView: View {
-    @ObservedObject var errorHandler: PaymentErrorHandler
-    let onDismiss: () -> Void
-    let onRetry: () -> Void
-    
-    var body: some View {
-        if let error = errorHandler.currentError {
-            VStack(spacing: 16) {
-                // Error icon
-                Image(systemName: iconName(for: error))
-                    .font(.system(size: 48))
-                    .foregroundColor(iconColor(for: error))
-                
-                // Title
-                Text(error.title)
-                    .font(.headline)
-                
-                // Message
-                Text(error.message)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                
-                // Recovery progress
-                if errorHandler.isRecovering {
-                    ProgressView()
-                        .padding()
-                }
-                
-                // Actions
-                HStack(spacing: 12) {
-                    Button("Dismiss") {
-                        errorHandler.currentError = nil
-                        onDismiss()
-                    }
-                    .buttonStyle(.bordered)
-                    
-                    if let action = error.recoveryAction, error.isRecoverable {
-                        Button(action) {
-                            Task {
-                                if await errorHandler.attemptRecovery() {
-                                    onRetry()
-                                }
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(errorHandler.isRecovering)
-                    }
-                }
-            }
-            .padding()
-            .background(Color(.systemBackground))
-            .cornerRadius(16)
-            .shadow(radius: 10)
-        }
-    }
-    
-    func iconName(for error: PaymentError) -> String {
-        switch error {
-        case .insufficientBalance: return "creditcard.trianglebadge.exclamationmark"
-        case .rateLimited: return "clock.badge.exclamationmark"
-        case .paymentFailed: return "xmark.circle"
-        case .connectionLost: return "wifi.exclamationmark"
-        case .invoiceExpired: return "clock.badge.xmark"
-        case .network: return "network.slash"
-        case .cancelled: return "xmark"
-        case .unknown: return "exclamationmark.triangle"
-        }
-    }
-    
-    func iconColor(for error: PaymentError) -> Color {
-        switch error {
-        case .insufficientBalance, .invoiceExpired:
-            return .orange
-        case .rateLimited:
-            return .yellow
-        case .cancelled:
-            return .gray
-        default:
-            return .red
-        }
-    }
-}
-```
-
-## Retry Strategies
-
-### Exponential Backoff
-
-```swift
-func payWithRetry(_ invoice: String, maxAttempts: Int = 3) async throws -> PaymentResult {
-    var lastError: Error?
-    
-    for attempt in 0..<maxAttempts {
-        do {
-            return try await walletManager.payInvoice(invoice)
-        } catch let error as NWCError {
-            lastError = error
-            
-            // Don't retry certain errors
+        case .paid:
+            "Paid."
+        case .refused(let error):
             switch error.code {
-            case .insufficientBalance, .unauthorized, .notImplemented:
-                throw error
-            case .rateLimited:
-                // Wait longer for rate limiting
-                let delay = UInt64(60_000_000_000) // 60 seconds
-                try await Task.sleep(nanoseconds: delay)
-            default:
-                // Exponential backoff
-                let delay = UInt64(pow(2.0, Double(attempt))) * 1_000_000_000
-                try await Task.sleep(nanoseconds: delay)
+            case .insufficientBalance: "Your wallet doesn't have enough funds."
+            case .quotaExceeded: "This payment is over the budget you gave this app in your wallet."
+            case .rateLimited: "Too many requests. Try again in a minute."
+            case .restricted, .unauthorized: "Your wallet did not allow this. Check the connection in your wallet."
+            default: error.message
             }
-        }
-    }
-    
-    throw lastError ?? NWCError(code: .other, message: "Max retries exceeded")
-}
-```
-
-### Circuit Breaker Pattern
-
-```swift
-actor PaymentCircuitBreaker {
-    private var failures = 0
-    private var lastFailure: Date?
-    private let threshold = 5
-    private let resetTimeout: TimeInterval = 60
-    
-    enum State {
-        case closed    // Normal operation
-        case open      // Failing, reject requests
-        case halfOpen  // Testing if recovered
-    }
-    
-    var state: State {
-        guard failures >= threshold else { return .closed }
-        
-        if let lastFailure = lastFailure,
-           Date().timeIntervalSince(lastFailure) > resetTimeout {
-            return .halfOpen
-        }
-        
-        return .open
-    }
-    
-    func recordSuccess() {
-        failures = 0
-        lastFailure = nil
-    }
-    
-    func recordFailure() {
-        failures += 1
-        lastFailure = Date()
-    }
-    
-    func shouldAllowRequest() -> Bool {
-        switch state {
-        case .closed, .halfOpen:
-            return true
-        case .open:
-            return false
-        }
-    }
-}
-
-// Usage
-class ResilientPaymentService {
-    private let walletManager: WalletConnectManager
-    private let circuitBreaker = PaymentCircuitBreaker()
-    
-    func pay(_ invoice: String) async throws -> PaymentResult {
-        guard await circuitBreaker.shouldAllowRequest() else {
-            throw PaymentError.rateLimited
-        }
-        
-        do {
-            let result = try await walletManager.payInvoice(invoice)
-            await circuitBreaker.recordSuccess()
-            return result
-        } catch {
-            await circuitBreaker.recordFailure()
-            throw error
+        case .notAttempted:
+            "Your wallet could not be reached. Nothing was paid."
+        case .unknown:
+            "Your wallet has not confirmed this payment yet. It may still go through."
         }
     }
 }
 ```
 
-## Validation Before Payment
+"Payment failed" for a payment that may have succeeded is the message to avoid.
 
-### Pre-flight Checks
+## Logging
 
-```swift
-func validatePayment(invoice: String, amount: Int64) async throws {
-    // Check connection
-    guard case .connected = walletManager.connectionState else {
-        throw PaymentError.connectionLost
-    }
-    
-    // Check wallet supports payment
-    guard walletManager.supportsMethod(.payInvoice) else {
-        throw PaymentError.unknown("Wallet doesn't support payments")
-    }
-    
-    // Check balance (if supported)
-    if walletManager.supportsMethod(.getBalance) {
-        let balance = try await walletManager.getBalance()
-        if balance < amount {
-            throw PaymentError.insufficientBalance(
-                required: amount,
-                available: balance
-            )
-        }
-    }
-    
-    // Validate invoice format
-    guard invoice.lowercased().hasPrefix("lnbc") ||
-          invoice.lowercased().hasPrefix("lntb") ||
-          invoice.lowercased().hasPrefix("lnbcrt") else {
-        throw PaymentError.unknown("Invalid invoice format")
-    }
-}
-```
-
-## Logging and Diagnostics
-
-### Payment Event Logging
+An invoice says who is paid and how much, a preimage is proof of payment, and a connection URI is a credential. Keep all three out of logs. What helps when diagnosing a failure is the error code, the kind of failure, and how long the request waited:
 
 ```swift
-struct PaymentLogger {
-    static func logAttempt(invoice: String, amount: Int64) {
-        print("[NWC] Payment attempt - amount: \(amount) msats")
-    }
-    
-    static func logSuccess(result: PaymentResult, duration: TimeInterval) {
-        print("[NWC] Payment success - preimage: \(result.preimage.prefix(16))... duration: \(duration)s")
-    }
-    
-    static func logFailure(error: Error, invoice: String) {
-        if let nwcError = error as? NWCError {
-            print("[NWC] Payment failed - code: \(nwcError.code.rawValue) message: \(nwcError.message)")
-        } else {
-            print("[NWC] Payment failed - error: \(error.localizedDescription)")
-        }
-    }
-}
-
-// Usage
-func payWithLogging(_ invoice: String) async throws -> PaymentResult {
-    let amount: Int64 = 1000 // Parse from invoice
-    PaymentLogger.logAttempt(invoice: invoice, amount: amount)
-    
-    let start = Date()
-    
-    do {
-        let result = try await walletManager.payInvoice(invoice)
-        PaymentLogger.logSuccess(result: result, duration: Date().timeIntervalSince(start))
-        return result
-    } catch {
-        PaymentLogger.logFailure(error: error, invoice: invoice)
-        throw error
-    }
-}
-```
-
-## User Experience Tips
-
-### 1. Show Progress During Payment
-
-```swift
-struct PaymentProgressView: View {
-    @State private var status = "Initiating payment..."
-    
-    var body: some View {
-        VStack(spacing: 16) {
-            ProgressView()
-                .scaleEffect(1.5)
-            
-            Text(status)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-        }
-        .onAppear {
-            animateStatus()
-        }
-    }
-    
-    func animateStatus() {
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            status = "Finding payment route..."
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            status = "Processing payment..."
-        }
-    }
-}
-```
-
-### 2. Provide Clear Error Messages
-
-Always translate technical errors into user-friendly language:
-
-```swift
-extension NWCError {
-    var userFriendlyMessage: String {
-        switch code {
-        case .insufficientBalance:
-            return "You don't have enough funds. Please add more to your wallet."
-        case .rateLimited:
-            return "You're making too many requests. Please wait a minute and try again."
-        case .paymentFailed:
-            return "The payment couldn't be completed. The recipient may be offline."
-        case .unauthorized:
-            return "Your wallet connection has expired. Please reconnect."
-        default:
-            return "Something went wrong. Please try again."
-        }
-    }
-}
-```
-
-### 3. Offer Contextual Help
-
-```swift
-struct ErrorHelpView: View {
-    let error: PaymentError
-    
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("What happened?")
-                .font(.headline)
-            
-            Text(error.message)
-            
-            Text("What can I do?")
-                .font(.headline)
-                .padding(.top)
-            
-            Text(helpText)
-        }
-    }
-    
-    var helpText: String {
-        switch error {
-        case .insufficientBalance:
-            return "Open your wallet app and add funds via Lightning or on-chain deposit."
-        case .paymentFailed:
-            return "Try again in a few minutes. If it keeps failing, ask the recipient for a new invoice."
-        case .connectionLost:
-            return "Check your internet connection, then tap Reconnect."
-        default:
-            return "If this keeps happening, try disconnecting and reconnecting your wallet."
-        }
-    }
-}
+logger.info("pay_invoice refused: \(error.code.rawValue, privacy: .public)")
+logger.info("pay_invoice unanswered after \(duration.formatted(), privacy: .public)")
 ```
 
 ## See Also
@@ -637,3 +237,4 @@ struct ErrorHelpView: View {
 - ``WalletConnectManager``
 - ``NWCError``
 - ``NWCErrorCode``
+- ``Bolt11Invoice``

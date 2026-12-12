@@ -74,8 +74,19 @@ public actor BunkerSigner {
 
     private var sessions: [String: BunkerClientSession] = [:]
 
-    /// Secrets embedded in issued bunker URIs, awaiting their single use.
-    private var issuedSecrets: Set<String> = []
+    /// Secrets embedded in issued bunker URIs, awaiting their single use,
+    /// each with when it runs out.
+    private var issuedSecrets: [String: BunkerIssuedSecret] = [:]
+
+    /// The most secrets kept waiting at once. Each is a way in, and an app
+    /// that issues a URI every time a screen appears would otherwise leave
+    /// them to pile up; the oldest go first.
+    private static let maxIssuedSecrets = 64
+
+    /// The one read of the secrets the session store kept. Whatever is
+    /// about to write secrets waits for it, so that nothing is overwritten
+    /// before it has been read.
+    private var storedSecretsLoad: Task<Void, Never>?
 
     /// Secrets already consumed by a successful connect. Per spec, further
     /// connect attempts with these are ignored outright.
@@ -234,6 +245,9 @@ public actor BunkerSigner {
             sessions = Dictionary(stored.map { ($0.clientPubkey, $0) }, uniquingKeysWith: { _, newest in newest })
         }
 
+        // URIs issued before the last run ended, if the store keeps them.
+        await loadStoredSecretsIfNeeded()
+
         await installAuthenticator()
 
         let relays = listeningRelays
@@ -241,7 +255,8 @@ public actor BunkerSigner {
             do {
                 try await pool.addRelay(url: relay)
             } catch {
-                nip46Logger.warning("Skipping invalid bunker relay \(relay): \(error.localizedDescription)")
+                // Not an address, or one relay more than the pool holds.
+                nip46Logger.warning("Not listening on bunker relay \(relay): \(error.localizedDescription)")
             }
         }
 
@@ -258,7 +273,7 @@ public actor BunkerSigner {
         // disconnect came too early for the connections those dials have
         // made since.
         guard running else {
-            await pool.disconnectAll()
+            await disconnectPoolIfOwn()
             return
         }
 
@@ -310,7 +325,7 @@ public actor BunkerSigner {
             self.requestSubscriptionID = nil
         }
 
-        await pool.disconnectAll()
+        await disconnectPoolIfOwn()
 
         // Results of signing and decrypting are not kept past the run they
         // were made in.
@@ -326,10 +341,26 @@ public actor BunkerSigner {
     /// authorizes exactly one successful `connect`; further attempts reusing
     /// it are ignored per spec. Call again for each new client you want to
     /// let in.
+    ///
+    /// The secret runs out after ``BunkerConfiguration/issuedSecretLifetime``
+    /// whether or not it was used. It outlives this process only if the
+    /// session store keeps issued secrets
+    /// (``BunkerSessionStore/saveIssuedSecrets(_:)``).
     public func makeBunkerURI() async throws -> String {
         let signerPubkey = try await signerKeys.publicKey()
+        // Before anything is written: what the store holds from the last
+        // run is added to, not replaced.
+        await loadStoredSecretsIfNeeded()
         let secret = Self.generateSecret()
-        issuedSecrets.insert(secret)
+        let lifetime = configuration.issuedSecretLifetime
+        let now = Date()
+        issuedSecrets[secret] = BunkerIssuedSecret(
+            secret: secret,
+            issuedAt: now,
+            expiresAt: lifetime > 0 ? now.addingTimeInterval(lifetime) : nil
+        )
+        discardExpiredSecrets()
+        await persistIssuedSecrets()
 
         var components = URLComponents()
         components.scheme = "bunker"
@@ -344,8 +375,63 @@ public actor BunkerSigner {
     }
 
     /// Revokes every issued-but-unused bunker URI secret.
-    public func revokeIssuedSecrets() {
+    public func revokeIssuedSecrets() async {
+        // Those of an earlier run are revoked with the rest, not read back
+        // in afterwards.
+        await loadStoredSecretsIfNeeded()
         issuedSecrets.removeAll()
+        await persistIssuedSecrets()
+    }
+
+    /// How many issued `bunker://` URIs are still waiting to be used.
+    public func outstandingBunkerURICount() -> Int {
+        discardExpiredSecrets()
+        return issuedSecrets.count
+    }
+
+    /// Drops the secrets whose time is up, and the oldest of those left if
+    /// there are more than ``maxIssuedSecrets``.
+    private func discardExpiredSecrets() {
+        let now = Date()
+        issuedSecrets = issuedSecrets.filter { !$0.value.isExpired(at: now) }
+
+        let excess = issuedSecrets.count - Self.maxIssuedSecrets
+        guard excess > 0 else { return }
+        let oldest = issuedSecrets.values
+            .sorted { $0.issuedAt < $1.issuedAt }
+            .prefix(excess)
+        for secret in oldest {
+            issuedSecrets[secret.secret] = nil
+        }
+    }
+
+    /// Reads the secrets the store kept from an earlier run, once, and puts
+    /// them next to those issued since.
+    private func loadStoredSecretsIfNeeded() async {
+        if let storedSecretsLoad {
+            await storedSecretsLoad.value
+            return
+        }
+
+        let load = Task { await self.readStoredSecrets() }
+        storedSecretsLoad = load
+        await load.value
+    }
+
+    private func readStoredSecrets() async {
+        guard let stored = try? await sessionStore.loadIssuedSecrets() else { return }
+        for secret in stored where issuedSecrets[secret.secret] == nil {
+            issuedSecrets[secret.secret] = secret
+        }
+        discardExpiredSecrets()
+    }
+
+    private func persistIssuedSecrets() async {
+        do {
+            try await sessionStore.saveIssuedSecrets(Array(issuedSecrets.values))
+        } catch {
+            nip46Logger.error("Failed to persist issued bunker secrets", error: error)
+        }
     }
 
     /// Connects to a client that presented a `nostrconnect://` URI (the
@@ -375,13 +461,14 @@ public actor BunkerSigner {
             do {
                 try await pool.addRelay(url: relay)
             } catch {
-                nip46Logger.warning("Skipping invalid nostrconnect relay \(relay): \(error.localizedDescription)")
+                nip46Logger.warning("Not listening on nostrconnect relay \(relay): \(error.localizedDescription)")
             }
         }
         await pool.connectAll()
 
         // The client hears nothing that is not sent to one of its own relays.
         guard await !pool.connectedRelayURLs.isDisjoint(with: uri.relays) else {
+            releaseRelays(uri.relays)
             throw BunkerSignerError.clientUnreachable
         }
 
@@ -415,6 +502,7 @@ public actor BunkerSigner {
         guard delivered else {
             sessions[uri.clientPubkey] = previous
             await persistSessions()
+            releaseRelays(uri.relays)
             throw BunkerSignerError.publishFailed
         }
 
@@ -490,11 +578,52 @@ public actor BunkerSigner {
     /// Removes a client session. The client's future requests are refused
     /// until it connects again, and those of its requests still waiting for
     /// a decision are refused now.
+    ///
+    /// Relays the signer was listening on for this client alone are let go
+    /// of, unless the pool is shared
+    /// (``BunkerConfiguration/sharesRelayPool``).
     public func revokeSession(clientPubkey: String) async {
-        guard sessions.removeValue(forKey: clientPubkey) != nil else { return }
+        guard let session = sessions.removeValue(forKey: clientPubkey) else { return }
         await persistSessions()
         forgetAnswers(givenTo: clientPubkey)
         cancelPendingApprovals(ofClient: clientPubkey, answering: "unauthorized")
+        releaseRelays(session.relays)
+    }
+
+    /// Takes out of the pool the relays among `candidates` that neither the
+    /// configuration nor a session names any more.
+    ///
+    /// A pool holds only so many relays, and every `nostrconnect://` client
+    /// brings its own: left in after their sessions ended, they would use up
+    /// the room for the next client's. They go once the responses now on
+    /// their way have left — a refusal still has to reach the client through
+    /// them. A pool the app shares is left alone.
+    private func releaseRelays(_ candidates: [String]) {
+        guard !configuration.sharesRelayPool, !candidates.isEmpty else { return }
+
+        let outgoing = Array(requestTasks.values)
+        finishOutsideConsumeLoop {
+            for task in outgoing {
+                await task.value
+            }
+            await self.removeUnlistenedRelays(among: candidates)
+        }
+    }
+
+    private func removeUnlistenedRelays(among candidates: [String]) async {
+        // Looked up now, not when the release was asked for: a client that
+        // connected in the meantime keeps the relays it named.
+        let listening = Set(listeningRelays)
+        for relay in Set(candidates).subtracting(listening) {
+            await pool.removeRelay(url: relay)
+        }
+    }
+
+    /// Disconnects the pool's relays, unless the pool is not the signer's
+    /// alone.
+    private func disconnectPoolIfOwn() async {
+        guard !configuration.sharesRelayPool else { return }
+        await pool.disconnectAll()
     }
 
     /// Drops what is kept for a client whose session is over: the answers it
@@ -694,7 +823,9 @@ public actor BunkerSigner {
             return
         }
 
-        let hasValidSecret = secret.map { issuedSecrets.contains($0) } ?? false
+        // A secret whose time is up is no secret any more.
+        discardExpiredSecrets()
+        let hasValidSecret = secret.map { issuedSecrets[$0] != nil } ?? false
 
         let accepted: Bool
         switch configuration.connectPolicy {
@@ -712,8 +843,9 @@ public actor BunkerSigner {
         }
 
         if let secret, hasValidSecret {
-            issuedSecrets.remove(secret)
+            issuedSecrets[secret] = nil
             consumedSecrets.insert(secret)
+            await persistIssuedSecrets()
         }
 
         let requested: [String] = request.params.count > 2
@@ -809,6 +941,7 @@ public actor BunkerSigner {
         await persistSessions()
         forgetAnswers(givenTo: clientPubkey)
         cancelPendingApprovals(ofClient: clientPubkey, answering: nil)
+        releaseRelays(session.relays)
         emit(.clientLoggedOut(session))
     }
 

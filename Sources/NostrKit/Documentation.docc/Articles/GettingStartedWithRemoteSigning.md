@@ -72,7 +72,7 @@ This flow is best when:
 
 ### Basic Setup
 
-Add `RemoteSignerManager` to your SwiftUI app:
+`RemoteSignerManager` is an `@Observable` class that lives on the main actor. Create one for the lifetime of your app and put it in the environment:
 
 ```swift
 import SwiftUI
@@ -80,27 +80,39 @@ import NostrKit
 
 @main
 struct MyApp: App {
-    @StateObject private var signerManager = RemoteSignerManager()
-    
+    @State private var signerManager = RemoteSignerManager()
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .environmentObject(signerManager)
+                .environment(signerManager)
+                // Takes up the pairing saved in the Keychain, if there is one.
+                .task { _ = try? await signerManager.resume() }
+                // Sockets do not survive the background.
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    await signerManager.refreshConnections()
+                }
         }
     }
 }
 ```
 
+Views read it with `@Environment(RemoteSignerManager.self)`.
+
 ### Configuration Options
 
-Customize the manager with rate limiting:
-
 ```swift
-// Default: 30 requests per minute
+// 30 requests a minute at most, which is the default
 let signerManager = RemoteSignerManager()
 
-// Higher limit for power users
-let signerManager = RemoteSignerManager(maxRequestsPerMinute: 60)
+// A higher limit
+let busy = RemoteSignerManager(maxRequestsPerMinute: 60)
+
+// A manager holds one pairing. For several accounts, make one manager each:
+// the namespace keeps their Keychain entries apart.
+let work = RemoteSignerManager(storageNamespace: "work")
 ```
 
 ## Connecting via Bunker URI
@@ -111,66 +123,50 @@ When a user provides a `bunker://` URI:
 
 ```swift
 struct ConnectSignerView: View {
-    @EnvironmentObject var signerManager: RemoteSignerManager
+    @Environment(RemoteSignerManager.self) private var signerManager
+
     @State private var bunkerURI = ""
     @State private var isConnecting = false
-    @State private var error: Error?
-    
+    @State private var message: String?
+
     var body: some View {
         VStack(spacing: 20) {
             TextField("Paste bunker:// URI", text: $bunkerURI)
                 .textFieldStyle(.roundedBorder)
-                .autocapitalization(.none)
                 .autocorrectionDisabled()
-            
-            Button("Connect Signer") {
-                Task { await connect() }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(bunkerURI.isEmpty || isConnecting)
-            
+
+            Button("Connect Signer") { isConnecting = true }
+                .buttonStyle(.borderedProminent)
+                .disabled(bunkerURI.isEmpty || isConnecting)
+
             if isConnecting {
-                ProgressView("Connecting to signer...")
+                ProgressView("Connecting to signer…")
             }
-            
-            if let error = error {
-                Text(error.localizedDescription)
-                    .foregroundColor(.red)
+            if let message {
+                Text(message)
+                    .foregroundStyle(.red)
                     .font(.caption)
             }
         }
         .padding()
-    }
-    
-    func connect() async {
-        isConnecting = true
-        error = nil
-        
-        do {
-            try await signerManager.connect(
-                bunkerURI: bunkerURI,
-                alias: "My Signer"
-            )
-            // Success! Signer is now connected
-        } catch let nip46Error as NIP46.NIP46Error {
-            handleNIP46Error(nip46Error)
-        } catch {
-            self.error = error
+        // The button starts the work; the task does it, and is cancelled
+        // with the view.
+        .task(id: isConnecting) {
+            guard isConnecting else { return }
+            defer { isConnecting = false }
+            message = await connect()
         }
-        
-        isConnecting = false
     }
-    
-    func handleNIP46Error(_ error: NIP46.NIP46Error) {
-        switch error {
-        case .timeout:
-            self.error = NSError(
-                domain: "NIP46",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Connection timed out. Is your signer online?"]
-            )
-        default:
-            self.error = error
+
+    /// Returns what to tell the person if it did not work.
+    private func connect() async -> String? {
+        do {
+            try await signerManager.connect(bunkerURI: bunkerURI, alias: "My Signer")
+            return nil
+        } catch NIP46.NIP46Error.timeout {
+            return "Connection timed out. Is your signer online?"
+        } catch {
+            return error.localizedDescription
         }
     }
 }
@@ -180,59 +176,65 @@ struct ConnectSignerView: View {
 
 ### Generate QR Code
 
-For the client-initiated flow, generate a URI and display it:
+For the client-initiated flow, generate a URI, display it, and wait for the signer for as long as it is on screen:
 
 ```swift
 import CoreImage.CIFilterBuiltins
 
 struct QRConnectView: View {
-    @EnvironmentObject var signerManager: RemoteSignerManager
+    @Environment(RemoteSignerManager.self) private var signerManager
+    @Environment(\.openURL) private var openURL
+
     @State private var connectURI: NIP46.NostrConnectURI?
-    @State private var isWaiting = false
-    @State private var error: Error?
-    
+    @State private var message: String?
+
     var body: some View {
         VStack(spacing: 20) {
-            if let uri = connectURI {
-                // Display QR code
-                QRCodeView(string: uri.toString())
+            if let connectURI {
+                QRCodeView(string: connectURI.toString())
                     .frame(width: 250, height: 250)
-                
+
                 Text("Scan with your signer app")
                     .font(.headline)
-                
-                // Also show copyable text
-                Text(uri.toString())
-                    .font(.caption)
-                    .lineLimit(3)
-                    .truncationMode(.middle)
-                
-                Button("Copy URI") {
-                    UIPasteboard.general.string = uri.toString()
+
+                // A signer on this device takes the URI directly
+                if let url = URL(string: connectURI.toString()) {
+                    Button("Open in Signer App") { openURL(url) }
+                        .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
-                
-                if isWaiting {
-                    ProgressView("Waiting for signer...")
-                }
+                ShareLink(item: connectURI.toString())
+
+                ProgressView("Waiting for signer…")
             } else {
-                Button("Generate Connection") {
-                    generateAndWait()
-                }
-                .buttonStyle(.borderedProminent)
+                Button("Generate Connection") { generate() }
+                    .buttonStyle(.borderedProminent)
             }
-            
-            if let error = error {
-                Text(error.localizedDescription)
-                    .foregroundColor(.red)
+
+            if let message {
+                Text(message)
+                    .foregroundStyle(.red)
             }
         }
         .padding()
+        .task(id: connectURI) {
+            guard let connectURI else { return }
+            do {
+                try await signerManager.waitForConnection(
+                    uri: connectURI,
+                    timeout: 300, // 5 minutes
+                    alias: "My Signer"
+                )
+            } catch {
+                // Nothing to report when the view went away
+                guard !Task.isCancelled else { return }
+                message = error.localizedDescription
+                self.connectURI = nil
+            }
+        }
     }
-    
-    func generateAndWait() {
+
+    private func generate() {
         do {
-            // Generate the URI
             connectURI = try signerManager.createNostrConnectURI(
                 relays: ["wss://relay.damus.io", "wss://relay.nostr.band"],
                 permissions: [
@@ -244,56 +246,32 @@ struct QRConnectView: View {
                 name: "My Nostr App",
                 url: "https://myapp.example.com"
             )
-            
-            // Wait for the signer to connect
-            Task {
-                isWaiting = true
-                do {
-                    try await signerManager.waitForConnection(
-                        uri: connectURI!,
-                        timeout: 300, // 5 minutes
-                        alias: "My Signer"
-                    )
-                    // Success!
-                } catch {
-                    self.error = error
-                }
-                isWaiting = false
-            }
+            message = nil
         } catch {
-            self.error = error
+            message = error.localizedDescription
         }
     }
 }
 
 struct QRCodeView: View {
     let string: String
-    
+
     var body: some View {
-        if let image = generateQRCode(from: string) {
-            Image(uiImage: image)
+        if let image = Self.qrCode(for: string) {
+            Image(decorative: image, scale: 1)
                 .interpolation(.none)
                 .resizable()
                 .scaledToFit()
         }
     }
-    
-    func generateQRCode(from string: String) -> UIImage? {
-        let context = CIContext()
+
+    private static func qrCode(for string: String) -> CGImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"
-        
-        guard let outputImage = filter.outputImage else { return nil }
-        
-        let transform = CGAffineTransform(scaleX: 10, y: 10)
-        let scaledImage = outputImage.transformed(by: transform)
-        
-        guard let cgImage = context.createCGImage(scaledImage, from: scaledImage.extent) else {
-            return nil
-        }
-        
-        return UIImage(cgImage: cgImage)
+
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
     }
 }
 ```
@@ -304,61 +282,52 @@ Track the connection status in your UI:
 
 ```swift
 struct ConnectionStatusView: View {
-    @EnvironmentObject var signerManager: RemoteSignerManager
-    
+    @Environment(RemoteSignerManager.self) private var signerManager
+
     var body: some View {
         HStack {
             Circle()
                 .fill(statusColor)
                 .frame(width: 12, height: 12)
-            
+
             Text(statusText)
                 .font(.subheadline)
-            
+
             Spacer()
-            
+
             if let pubkey = signerManager.userPublicKey {
-                Text(String(pubkey.prefix(8)) + "...")
+                Text(pubkey.prefix(8) + "…")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal)
     }
-    
-    var statusColor: Color {
+
+    private var statusColor: Color {
         switch signerManager.connectionState {
-        case .connected:
-            return .green
-        case .connecting, .waitingForSigner:
-            return .orange
-        case .disconnected:
-            return .gray
-        case .authRequired:
-            return .yellow
-        case .failed:
-            return .red
+        case .connected: .green
+        case .connecting, .waitingForSigner: .orange
+        case .disconnected: .gray
+        case .authRequired: .yellow
+        case .failed: .red
         }
     }
-    
-    var statusText: String {
+
+    private var statusText: String {
         switch signerManager.connectionState {
-        case .connected:
-            return "Connected"
-        case .connecting:
-            return "Connecting..."
-        case .waitingForSigner:
-            return "Waiting for signer..."
-        case .disconnected:
-            return "Disconnected"
-        case .authRequired(let url):
-            return "Auth required"
-        case .failed(let message):
-            return "Error: \(message)"
+        case .connected: "Connected"
+        case .connecting: "Connecting…"
+        case .waitingForSigner: "Waiting for signer…"
+        case .disconnected: "Disconnected"
+        case .authRequired: "Authentication required"
+        case .failed(let message): "Error: \(message)"
         }
     }
 }
 ```
+
+`connectionState` says whether there is a pairing. Whether anything can reach the signer right now is ``RemoteSignerManager/hasRelayConnection``: it is `false` while every relay of the pairing is down, and the manager dials them again on its own.
 
 ## Signing Events
 
@@ -428,6 +397,18 @@ func updateProfile(name: String, about: String) async throws -> NostrEvent {
 }
 ```
 
+### As a Signer for Everything Else
+
+`RemoteSignerManager` is a ``NostrSigner``. Whatever in NostrKit writes takes one, so a key held by another app works like a key held by yours:
+
+```swift
+let signer: any NostrSigner = signerManager
+
+let note = try await signer.sign(UnsignedEvent(kind: 1, content: "Signed elsewhere"))
+try await contentManager.react(to: eventId, with: "+", signer: signer)
+try await profileManager.follow(pubkey, signer: signer)
+```
+
 ## Encryption Operations
 
 ### Encrypt a Direct Message (NIP-44)
@@ -455,26 +436,11 @@ func decryptMessage(_ ciphertext: String, from senderPubkey: String) async throw
 }
 ```
 
-### Full DM Flow
+### What They Are For
 
-```swift
-func sendEncryptedDM(content: String, to recipientPubkey: String) async throws -> NostrEvent {
-    // Encrypt the content
-    let encrypted = try await signerManager.nip44Encrypt(
-        plaintext: content,
-        recipientPubkey: recipientPubkey
-    )
-    
-    // Create and sign the event
-    let event = NIP46.UnsignedEvent(
-        kind: 4,  // Encrypted DM
-        content: encrypted,
-        tags: [["p", recipientPubkey]]
-    )
-    
-    return try await signerManager.signEvent(event)
-}
-```
+The signer encrypts and decrypts with the user's key, so your app can read and write what is meant for that user alone: the private part of a NIP-51 list, a draft, a private message. The managers use it that way — ``ProfileManager/mute(_:privately:signer:)`` encrypts the entry to the user's own key.
+
+Use NIP-44. NIP-04 is there to read old kind 4 messages and should not be used for new ones; private messages today are gift wraps (NIP-17), which are built from a NIP-44 encryption and a signature.
 
 ## Getting User Information
 
@@ -505,8 +471,9 @@ Show the URL while the state lasts:
 
 ```swift
 struct SignerAuthView: View {
-    @EnvironmentObject var signerManager: RemoteSignerManager
-    
+    @Environment(RemoteSignerManager.self) private var signerManager
+    @Environment(\.openURL) private var openURL
+
     var body: some View {
         VStack {
             if case .authRequired(let url) = signerManager.connectionState {
@@ -518,7 +485,7 @@ struct SignerAuthView: View {
                     .padding()
                 
                 Button("Open Authentication") {
-                    UIApplication.shared.open(url)
+                    openURL(url)
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -546,29 +513,23 @@ try await signerManager.logout()
 
 After `logout()` there is nothing for `reconnect()` to restore. Connecting again takes a new `bunker://` or `nostrconnect://` URI, and gets a new client key.
 
-## Automatic Reconnection
+## Reconnection
 
-RemoteSignerManager includes automatic reconnection with exponential backoff:
+A relay that drops is dialed again by itself, the subscription the signer's answers arrive on is put back on it, and requests that are waiting go on waiting. Nothing has to be done for that.
+
+Should the whole transport be lost — the stream of the signer's responses ends — the manager fails what was waiting with `.signerDisconnected` and connects again from the start, up to 10 times, waiting 1 second before the first attempt and twice as long before each one after, with some jitter and never more than 5 minutes.
 
 ```swift
-// Enable/disable auto-reconnection (enabled by default)
+// On by default
 signerManager.setAutoReconnect(enabled: true)
 
-// Manually trigger reconnection
-try await signerManager.reconnect()
-
-// Cancel pending reconnection attempts
+// Stop attempts that are scheduled
 signerManager.cancelReconnection()
 
-// Notify of connection loss (triggers auto-reconnect)
-signerManager.handleConnectionLost()
+// Connect again now. This asks the signer for a `ping`, so it fails while the
+// signer is asleep.
+try await signerManager.reconnect()
 ```
-
-The reconnection strategy:
-- Base delay: 1 second
-- Maximum delay: 5 minutes
-- Maximum attempts: 10
-- Includes jitter to prevent thundering herd
 
 An attempt that was scheduled when the connection dropped stands down if the app has brought the connection back in the meantime — with `reconnect()`, `resume()` or `refreshConnections()` — so a working connection is never taken down again by its own recovery.
 
@@ -729,36 +690,44 @@ let uri = try signerManager.createNostrConnectURI(
 
 ### 5. Provide Clear User Feedback
 
+A signature can take as long as the person takes to approve it. Say so while it lasts:
+
 ```swift
 struct SigningButton: View {
-    @EnvironmentObject var signerManager: RemoteSignerManager
     let onSign: () async throws -> Void
-    
+
     @State private var isSigning = false
-    
+    @State private var message: String?
+
     var body: some View {
-        Button(action: { Task { await sign() } }) {
+        Button {
+            isSigning = true
+        } label: {
             if isSigning {
                 HStack {
                     ProgressView()
-                        .scaleEffect(0.8)
-                    Text("Waiting for signer...")
+                    Text("Waiting for signer…")
                 }
             } else {
                 Text("Sign & Post")
             }
         }
         .disabled(isSigning)
-    }
-    
-    func sign() async {
-        isSigning = true
-        defer { isSigning = false }
-        
-        do {
-            try await onSign()
-        } catch {
-            // Handle error
+        .task(id: isSigning) {
+            guard isSigning else { return }
+            defer { isSigning = false }
+            do {
+                try await onSign()
+                message = nil
+            } catch {
+                message = error.localizedDescription
+            }
+        }
+
+        if let message {
+            Text(message)
+                .foregroundStyle(.red)
+                .font(.caption)
         }
     }
 }
