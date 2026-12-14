@@ -4,7 +4,7 @@ A Swift package for building NOSTR apps on Apple platforms: relay connections, s
 
 ## Overview
 
-NostrKit is the part of the stack that talks to the network and to the system. The protocol itself (events, keys, signatures, encryption, the NIP models) lives in [CoreNostr](../CoreNostr), which NostrKit re-exports: `import NostrKit` is all an app needs.
+NostrKit is the part of the stack that talks to the network and to the system. The protocol itself (events, keys, signatures, encryption, the NIP models) lives in [CoreNostr](https://github.com/SparrowTek/CoreNostr), which NostrKit re-exports: `import NostrKit` is all an app needs.
 
 - 🌐 **Relays**: a pool of WebSocket connections (`URLSession`) that reconnects, re-subscribes and answers NIP-42 challenges
 - 📡 **Subscriptions**: events verified, deduplicated across relays, and held to the filters that asked for them
@@ -594,5 +594,5 @@ MIT License - see [LICENSE](LICENSE) file for details.
 
 - [NOSTR Protocol](https://github.com/nostr-protocol/nostr)
 - [NIP Repository](https://github.com/nostr-protocol/nips)
-- [CoreNostr](../CoreNostr) - Platform-agnostic protocol implementation
+- [CoreNostr](https://github.com/SparrowTek/CoreNostr) - Platform-agnostic protocol implementation
 - [Awesome NOSTR](https://github.com/aljazceru/awesome-nostr) - Curated list of NOSTR resources
