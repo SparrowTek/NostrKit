@@ -13,9 +13,9 @@ A Nostr app does two kinds of work. One is the protocol: events, keys, signature
 - **Storage.** ``EventCache`` keeps verified events in memory and on disk.
 - **SwiftUI.** ``NostrEventStream`` is a list of events that a view can show.
 
-NostrKit needs iOS 18, macOS 15, Mac Catalyst 18, tvOS 18 or watchOS 11, and Swift 6.2.
+NostrKit needs iOS 18, macOS 15 or Mac Catalyst 18, and Swift 6.2. tvOS and watchOS are not supported.
 
-> Important: Import `NostrKit`, and only `NostrKit`. CoreNostr still ships an older `RelayPool`, `RelayDiscovery` and `ConnectionState` of its own. In a file that imports both modules `RelayPool()` quietly makes CoreNostr's, and the three names stop compiling as types unless you write `NostrKit.RelayPool` and so on.
+> Important: Import `NostrKit`, and only `NostrKit`. CoreNostr still ships an older `RelayPool` and `ConnectionState` of its own. In a file that imports both modules `RelayPool()` quietly makes CoreNostr's, and the two names stop compiling as types unless you write `NostrKit.RelayPool` and `NostrKit.ConnectionState`.
 
 ### Adding NostrKit to a Project
 

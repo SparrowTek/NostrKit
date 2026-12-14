@@ -20,9 +20,9 @@
 ///
 /// CoreNostr is re-exported below, so `import NostrKit` is the only import an
 /// app needs, and the only one it should write. CoreNostr still has an older
-/// `RelayPool`, `RelayDiscovery` and `ConnectionState` of its own. In a file
-/// that imports both modules `RelayPool()` makes CoreNostr's, and the three
-/// names no longer compile as types unless they are written `NostrKit.RelayPool`
-/// and so on.
+/// `RelayPool` and `ConnectionState` of its own. In a file that imports both
+/// modules `RelayPool()` makes CoreNostr's, and the two names no longer compile
+/// as types unless they are written `NostrKit.RelayPool` and
+/// `NostrKit.ConnectionState`.
 
 @_exported import CoreNostr

@@ -5,14 +5,19 @@ import PackageDescription
 let package = Package(
     name: "NostrKit",
     platforms: [
-        // Floor is iOS 18 / macOS 15 / tvOS 18 / watchOS 11 — what's needed
+        // Floor is iOS 18 / macOS 15 / Mac Catalyst 18 — what's needed
         // for Swift 6.2 language features used here (isolated deinit from
         // SE-0371, Sendable URLSession tasks, @Observable MainActor classes).
         // Widens reach vs. requiring the current OS major.
+        //
+        // tvOS and watchOS are not listed: NostrKit does not build for them.
+        // Its key stores use LocalAuthentication — tvOS has no such framework,
+        // watchOS has no biometric policy — and watchOS keeps ordinary apps
+        // from opening the WebSockets that relays need (TN3135). A platform
+        // that is not listed is not forbidden (SwiftPM cannot do that); it is
+        // only no longer promised.
         .macOS(.v15),
         .iOS(.v18),
-        .tvOS(.v18),
-        .watchOS(.v11),
         .macCatalyst(.v18)
     ],
     products: [

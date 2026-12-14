@@ -352,6 +352,24 @@ struct RelayServiceSocketTests {
         await pool.disconnectAll()
     }
 
+    @Test(
+        "an address that is not a relay's is refused, and the error names it",
+        arguments: ["https://relay.example.com", "relay.example.com", "not an address", ""]
+    )
+    func addressThatIsNoRelay(address: String) async {
+        let service = RelayService(url: address)
+
+        let error = await #expect(throws: RelayServiceError.self) {
+            try await service.connect()
+        }
+        guard case .invalidURL(let refused)? = error else {
+            Issue.record("Expected invalidURL, got \(String(describing: error))")
+            return
+        }
+        #expect(refused == address)
+        #expect(await service.isConnected == false)
+    }
+
     // MARK: - Volume
 
     @Test("a burst of events reaches the subscriber in full", arguments: [500, 5_000])
@@ -389,6 +407,33 @@ struct RelayServiceSocketTests {
         #expect(received == count, "\(count - received) of \(count) events never reached the subscriber")
 
         await pool.disconnectAll()
+    }
+
+    // The time limit turns an acknowledgement that never reaches its publisher
+    // into a failure: without it this test would wait for ever.
+    @Test("events published at the same moment are each acknowledged", .timeLimit(.minutes(1)))
+    func publishedTogether() async throws {
+        let author = try KeyPair.generate()
+        let notes = try (0..<10).map { index in
+            try CoreNostr.createTextNote(keyPair: author, content: "note \(index)")
+        }
+
+        try await withStoringRelay { pool, relay in
+            let acknowledged = await withTaskGroup(of: Bool.self) { group in
+                for note in notes {
+                    group.addTask {
+                        let results = await pool.publish(note)
+                        return results.count == 1 && results.allSatisfy(\.success)
+                    }
+                }
+                return await group.reduce(into: 0) { count, wasAcknowledged in
+                    if wasAcknowledged { count += 1 }
+                }
+            }
+
+            #expect(acknowledged == notes.count)
+            #expect(Set(relay.receivedEvents.map(\.id)) == Set(notes.map(\.id)))
+        }
     }
 
     @Test("a reader that is behind loses nothing: the socket waits for it")

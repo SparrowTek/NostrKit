@@ -1,5 +1,5 @@
 {
-  "originHash" : "d55564d9d00083197bb5a75d79e47e5a1f3d3fc638bdb8f2fe37ee7d64801d67",
+  "originHash" : "84ab38890cdec5b8301ba56a0d17fb694b6230c77657a0292bf6fa4b7cfe2c41",
   "pins" : [
     {
       "identity" : "corenostr",
@@ -7,7 +7,7 @@
       "location" : "https://github.com/SparrowTek/CoreNostr.git",
       "state" : {
         "branch" : "main",
-        "revision" : "fd01d2fe3aa59667991ea4288a71af0e3fe509a9"
+        "revision" : "48b544777521984a4443fd541c880f7bd7f0552a"
       }
     },
     {

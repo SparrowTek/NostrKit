@@ -564,9 +564,11 @@ The suite is written with Swift Testing. The pool, the remote signer and the wal
 
 ## Requirements
 
-- iOS 18.0+ / macOS 15.0+ / Mac Catalyst 18.0+ / tvOS 18.0+ / watchOS 11.0+
+- iOS 18.0+ / macOS 15.0+ / Mac Catalyst 18.0+
 - Swift 6.2+
 - Xcode 26.0+
+
+tvOS and watchOS are not supported: the key stores are built on LocalAuthentication's biometrics, and watchOS does not let an ordinary app open the WebSocket connections relays use. [CoreNostr](https://github.com/SparrowTek/CoreNostr) alone builds for both.
 
 ## Dependencies
 
