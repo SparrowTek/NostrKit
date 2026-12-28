@@ -154,6 +154,19 @@ let prompt = try await pool.fetchEvents(matching: [notes], timeout: 5, patience:
 
 Whichever you use, an event arrives once however many relays send it, and only if it matches the filters you asked with.
 
+A relay that is being dialed counts as one that has not answered yet, so a fetch right after launch does not take the first relay to be up for all of them. A relay that could not be reached the last time is not waited for.
+
+If you keep relays in several pools, by what they are for, one question can go to all of them. The first relay to finish, in any of the pools, starts the patience for the others:
+
+```swift
+let everywhere = try await RelayPool.fetchEvents(
+    matching: [notes],
+    from: [ownRelays, otherRelays],
+    timeout: 5,
+    patience: 1
+)
+```
+
 A subscription keeps its place through a reconnect: the pool sends it again to a relay that comes back. Close the ones you no longer read, with ``RelayPool/closeSubscription(id:)``. Using an id a second time replaces the subscription that had it.
 
 ### Asking Chosen Relays
@@ -226,7 +239,9 @@ A challenge goes stale within minutes. If the signer is another app that may be 
 
 ## Coming Back from the Background
 
-The system closes WebSockets soon after an app leaves the foreground. When it returns, dial again; the pool sends its subscriptions to each relay as it connects.
+The system closes WebSockets soon after an app leaves the foreground, and the app may not be told: a socket can look open and be dead. When the app returns, hang up and dial again; the pool sends its subscriptions to each relay as it connects.
+
+``RelayPool/startConnecting(to:)`` returns as soon as the relays are being dialed. What you fetch next waits for them, and a relay that is down holds up nothing.
 
 ```swift
 struct RootView: View {
@@ -237,7 +252,8 @@ struct RootView: View {
         Text("…")
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
-                await pool.connectAll()
+                await pool.disconnectAll()
+                await pool.startConnecting()
             }
     }
 }

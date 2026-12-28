@@ -167,7 +167,7 @@ actor NoteFormatter {
 
 ## The Background
 
-The system closes WebSockets shortly after an app leaves the foreground. Nothing arrives until it returns, and nothing is spent. On return, call ``RelayPool/connectAll()``; the pool sends its subscriptions again and relays answer with what they have stored, so use `since` to ask only for what was missed.
+The system closes WebSockets shortly after an app leaves the foreground. Nothing arrives until it returns, and nothing is spent. On return, call ``RelayPool/disconnectAll()`` and then ``RelayPool/startConnecting(to:)``; the pool sends its subscriptions again and relays answer with what they have stored, so use `since` to ask only for what was missed.
 
 ## Measuring
 

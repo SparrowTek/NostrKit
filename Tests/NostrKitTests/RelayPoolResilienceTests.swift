@@ -36,6 +36,9 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
     private var lingering: [AsyncStream<RelayMessage>.Continuation] = []
     private var holdsConnects = false
     private var heldConnects: [CheckedContinuation<Void, Never>] = []
+    private var holdsNextSubscribe = false
+    private var heldSubscribe: (id: String, continuation: CheckedContinuation<Void, Never>)?
+    private(set) var openSubscriptionIDs: Set<String> = []
 
     init(url: String) {
         self.url = url
@@ -55,6 +58,10 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
         connectCallCount += 1
         if holdsConnects {
             await withCheckedContinuation { heldConnects.append($0) }
+            // Told to fail while it was held: the dial comes to nothing late.
+            if connectShouldFail {
+                throw RelayError.notConnected
+            }
         }
         if continuation == nil {
             let (stream, continuation) = AsyncStream<RelayMessage>.makeStream()
@@ -81,11 +88,17 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
 
     func subscribe(id: String, filters: [Filter]) async throws {
         guard isConnected else { throw RelayError.notConnected }
+        if holdsNextSubscribe {
+            holdsNextSubscribe = false
+            await withCheckedContinuation { heldSubscribe = (id, $0) }
+        }
         subscribeCalls.append((id: id, filters: filters))
+        openSubscriptionIDs.insert(id)
     }
 
     func closeSubscription(id: String) async throws {
         closedSubscriptionIDs.append(id)
+        openSubscriptionIDs.remove(id)
     }
 
     func sendAuth(_ event: NostrEvent) async throws {
@@ -123,8 +136,8 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
     }
 
     /// Makes `connect()` wait until `releaseConnects()`: a dial that takes
-    /// its time. Like the real service's, it takes no notice of a
-    /// `disconnect()` in the meantime.
+    /// its time. It takes no notice of a `disconnect()` in the meantime,
+    /// which can also come a moment too late for the real service.
     func holdConnects() {
         holdsConnects = true
     }
@@ -139,6 +152,20 @@ actor ScriptedRelayConnection: NostrKit.RelayConnection {
 
     /// How many dials are waiting to be released.
     var heldConnectCount: Int { heldConnects.count }
+
+    /// Makes the next `REQ` wait until `releaseSubscribe()` before it goes
+    /// out: a socket that is slow to take it.
+    func holdNextSubscribe() {
+        holdsNextSubscribe = true
+    }
+
+    /// The subscription whose `REQ` is waiting to go out.
+    var heldSubscriptionID: String? { heldSubscribe?.id }
+
+    func releaseSubscribe() {
+        heldSubscribe?.continuation.resume()
+        heldSubscribe = nil
+    }
 
     /// Makes `disconnect()` leave the old connection's stream open until
     /// `endLingeringStreams()`, so that whoever is reading it learns of the
@@ -980,6 +1007,107 @@ struct RelayPoolResilienceTests {
         // Until the caller says so.
         try await pool.connect(to: relayURL)
         #expect(await pool.getRelay(relayURL)?.state == .connected)
+        await pool.disconnectAll()
+    }
+
+    @Test("whoever waits for somebody else's dial and is cancelled is let go at once")
+    func cancelledWhileJoiningADial() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        await connection.holdConnects()
+        let dialing = Task { try await pool.connect(to: relayURL) }
+        #expect(await eventually { await connection.connectCallCount == 1 })
+
+        let joining = Task { try await pool.connect(to: relayURL) }
+        try await Task.sleep(for: .milliseconds(50))
+        joining.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await joining.value
+        }
+        // The dial itself goes on.
+        await connection.releaseConnects()
+        try await dialing.value
+        #expect(await pool.getRelay(relayURL)?.state == .connected)
+    }
+
+    @Test("a relay disconnected and dialed again while it was being dialed is up once, and is heard")
+    func redialDuringADial() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        await connection.holdConnects()
+        try await pool.addRelay(url: relayURL, connection: connection)
+        let subscription = try await pool.subscribe(filters: [Filter(kinds: [24133])], id: "requests")
+        let received = StreamRecorder<NostrEvent>()
+        let recording = Task { await received.record(subscription.events) }
+        defer { recording.cancel() }
+
+        let firstDial = Task { try await pool.connect(to: relayURL) }
+        #expect(await eventually { await connection.heldConnectCount == 1 })
+
+        // An app that is back in the foreground makes its connections anew.
+        await pool.disconnectAll()
+        await pool.startConnecting()
+        #expect(await eventually { await connection.heldConnectCount == 2 })
+
+        // Both dials end on the one connection there is.
+        await connection.releaseConnects()
+        try await firstDial.value
+        #expect(await pool.getRelay(relayURL)?.state == .connected)
+        #expect(await eventually { await !connection.subscribeCalls.isEmpty })
+
+        // It stays up, and what the relay sends on it arrives.
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await pool.getRelay(relayURL)?.state == .connected)
+        #expect(await connection.connectCallCount == 2)
+        let event = try signedEvent("still there?", keyPair: KeyPair.generate())
+        await connection.emit(.event(subscriptionId: "requests", event: event))
+        #expect(await eventually { await received.elements.map(\.id) == [event.id] })
+        await pool.disconnectAll()
+    }
+
+    // MARK: - Subscriptions that are closed while a relay comes up
+
+    @Test("a subscription closed while its request goes out is closed on the relay too")
+    func closingWhileTheRequestGoesOut() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        try await pool.connect(to: relayURL)
+
+        await connection.holdNextSubscribe()
+        let subscribing = Task { try await pool.subscribe(filters: [Filter(kinds: [1])], id: "short") }
+        #expect(await eventually { await connection.heldSubscriptionID == "short" })
+        await pool.closeSubscription(id: "short")
+        await connection.releaseSubscribe()
+        _ = try await subscribing.value
+
+        #expect(await connection.openSubscriptionIDs.isEmpty)
+        await pool.disconnectAll()
+    }
+
+    @Test("a subscription closed before its turn on a relay that comes up is not opened there")
+    func closingBeforeTheRequestGoesOut() async throws {
+        let pool = makePool()
+        let connection = ScriptedRelayConnection(url: relayURL)
+        try await pool.addRelay(url: relayURL, connection: connection)
+        for id in ["one", "other"] {
+            _ = try await pool.subscribe(filters: [Filter(kinds: [1])], id: id)
+        }
+
+        // The relay comes up, and is slow to take the first request.
+        await connection.holdNextSubscribe()
+        let dialing = Task { try await pool.connect(to: relayURL) }
+        #expect(await eventually { await connection.heldSubscriptionID != nil })
+        let first = try #require(await connection.heldSubscriptionID)
+        let second = first == "one" ? "other" : "one"
+
+        await pool.closeSubscription(id: second)
+        await connection.releaseSubscribe()
+        try await dialing.value
+
+        #expect(await connection.openSubscriptionIDs == [first])
         await pool.disconnectAll()
     }
 }

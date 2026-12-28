@@ -26,6 +26,39 @@ struct NIP46BunkerHousekeepingTests {
         func saveSessions(_ sessions: [BunkerClientSession]) async throws { self.sessions = sessions }
     }
 
+    /// A session store that can be made to take its time over a save, while
+    /// it writes what comes in meanwhile at once.
+    private actor SlowStore: BunkerSessionStore {
+        private var sessions: [BunkerClientSession]
+        private var holdsNextSave = false
+        private var held: CheckedContinuation<Void, Never>?
+
+        init(sessions: [BunkerClientSession]) {
+            self.sessions = sessions
+        }
+
+        var isHoldingASave: Bool { held != nil }
+
+        func holdNextSave() {
+            holdsNextSave = true
+        }
+
+        func finishHeldSave() {
+            held?.resume()
+            held = nil
+        }
+
+        func loadSessions() async throws -> [BunkerClientSession] { sessions }
+
+        func saveSessions(_ sessions: [BunkerClientSession]) async throws {
+            if holdsNextSave {
+                holdsNextSave = false
+                await withCheckedContinuation { held = $0 }
+            }
+            self.sessions = sessions
+        }
+    }
+
     private struct Bunker {
         let bus: NIP46RelayBus
         let signer: BunkerSigner
@@ -73,6 +106,31 @@ struct NIP46BunkerHousekeepingTests {
             relays: relays,
             secret: "s3cr3t"
         ).toString()
+    }
+
+    // MARK: - One save at a time
+
+    @Test("a permission taken back stays taken back, however long the store was busy granting it")
+    func savesDoNotOvertakeEachOther() async throws {
+        let client = try KeyPair.generate().publicKey
+        let store = SlowStore(sessions: [BunkerClientSession(clientPubkey: client)])
+        let bunker = try await makeBunker(store: store)
+
+        await store.holdNextSave()
+        let granting = Task { await bunker.signer.setGrantedPermissions(["sign_event"], forClient: client) }
+        #expect(await eventually { await store.isHoldingASave })
+
+        // Taken back while that save is still under way. Time enough for
+        // the second save to get ahead of the first, if it could.
+        let revoking = Task { await bunker.signer.setGrantedPermissions([], forClient: client) }
+        try await Task.sleep(for: .milliseconds(200))
+        await store.finishHeldSave()
+        await granting.value
+        await revoking.value
+
+        #expect(await bunker.signer.activeSessions().first?.grantedPermissions == [])
+        #expect(try await store.loadSessions().first?.grantedPermissions == [])
+        await bunker.signer.stop()
     }
 
     // MARK: - Issued secrets across restarts

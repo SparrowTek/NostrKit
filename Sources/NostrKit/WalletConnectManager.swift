@@ -108,10 +108,12 @@ extension WalletRelayPool {
     /// then another has long been ready, which is all that request and
     /// response traffic needs. The dials still under way carry on.
     ///
-    /// - Returns: Whether a relay is connected.
+    /// - Parameter relayURLs: The relays one of which it takes, or `nil` if
+    ///   any will do.
+    /// - Returns: Whether such a relay is connected.
     @discardableResult
-    func connectToAnyRelay(patience: Duration = .seconds(10)) async -> Bool {
-        if hasConnectedRelay { return true }
+    func connectToAnyRelay(of relayURLs: [String]? = nil, patience: Duration = .seconds(10)) async -> Bool {
+        if isConnected(toAnyOf: relayURLs) { return true }
 
         // Started, not waited for: it returns when the slowest dial has.
         let everyDialResolved = OSAllocatedUnfairLock(initialState: false)
@@ -122,12 +124,16 @@ extension WalletRelayPool {
 
         let clock = ContinuousClock()
         let deadline = clock.now + patience
-        while !hasConnectedRelay, clock.now < deadline, !Task.isCancelled {
+        while !isConnected(toAnyOf: relayURLs), clock.now < deadline, !Task.isCancelled {
             // Nothing more is going to connect on account of this call.
             if everyDialResolved.withLock({ $0 }) { break }
             try? await Task.sleep(for: .milliseconds(25))
         }
-        return hasConnectedRelay
+        return isConnected(toAnyOf: relayURLs)
+    }
+
+    private func isConnected(toAnyOf relayURLs: [String]?) -> Bool {
+        relayURLs.map { !connectedRelayURLs.isDisjoint(with: $0) } ?? hasConnectedRelay
     }
 }
 

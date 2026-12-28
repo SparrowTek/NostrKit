@@ -69,10 +69,25 @@ public actor BunkerSigner {
 
     private var running: Bool { lifecycle == .running }
 
+    /// How often the signer has been started. A start that suspends tells by
+    /// it whether it is still the one under way: the signer can have been
+    /// stopped, and started again, in the meantime.
+    private var startCount = 0
+
+    /// What a run that was stopped is still finishing. The next start waits
+    /// for it: the relays it is disconnecting are the ones that start is
+    /// about to connect.
+    private var windingDown: Task<Void, Never>?
+
     private var consumeTask: Task<Void, Never>?
     private var requestSubscriptionID: String?
 
     private var sessions: [String: BunkerClientSession] = [:]
+
+    /// The latest read of the sessions the session store kept. Whatever
+    /// looks at them, or changes them, waits for it: a change made to what
+    /// has not been read yet would be undone by the reading.
+    private var storedSessionsLoad: Task<Void, Never>?
 
     /// Secrets embedded in issued bunker URIs, awaiting their single use,
     /// each with when it runs out.
@@ -87,6 +102,10 @@ public actor BunkerSigner {
     /// about to write secrets waits for it, so that nothing is overwritten
     /// before it has been read.
     private var storedSecretsLoad: Task<Void, Never>?
+
+    /// The save the session store was last given to do, for the next one to
+    /// wait for.
+    private var lastSave: Task<Void, Never>?
 
     /// Secrets already consumed by a successful connect. Per spec, further
     /// connect attempts with these are ignored outright.
@@ -112,10 +131,11 @@ public actor BunkerSigner {
     private var pendingApprovals: [BunkerApprovalRequest.ID: PendingApproval] = [:]
     private var approvalTimeoutTasks: [BunkerApprovalRequest.ID: Task<Void, Never>] = [:]
 
-    /// Work finishing off requests away from the consume loop: carrying out
-    /// an operation, publishing a response. Tracked so that ``stop()`` can
-    /// let it finish before it takes the relays away.
-    private var requestTasks: [UUID: Task<Void, Never>] = [:]
+    /// Work under way outside the consume loop — carrying out an operation,
+    /// publishing a response, linking a client — each with a way to wait for
+    /// it. Tracked so that ``stop()`` can let it finish before it takes the
+    /// relays away.
+    private var unfinishedWork: [UUID: @Sendable () async -> Void] = [:]
 
     /// What is left of the allowance of responses to clients without a
     /// session. See ``BunkerConfiguration/maxUnknownClientResponsesPerMinute``.
@@ -222,7 +242,26 @@ public actor BunkerSigner {
     ///
     /// Safe to call while offline — the subscription attaches as relays come
     /// up and survives reconnects.
-    public func start() async throws {
+    ///
+    /// The signer listens as soon as its sessions are loaded, and answers on
+    /// each relay from the moment that one is up. This returns when every
+    /// relay has been dialed, though, and one that does not answer takes ten
+    /// seconds to be given up on. An app that has something to show in the
+    /// meantime — the client list, a prompt that has come in — does not wait
+    /// for that:
+    ///
+    /// ```swift
+    /// try await signer.start(waitingForRelays: false)
+    /// ```
+    ///
+    /// ``stop()`` ends a start that is still under way. That is no error:
+    /// this then returns, and the signer is stopped.
+    ///
+    /// - Parameter waitingForRelays: Whether to return only when every relay
+    ///   is up or has been given up on.
+    /// - Throws: ``BunkerSignerError/noRelaysConfigured``, or what the key
+    ///   provider throws if there is no signer identity to start with.
+    public func start(waitingForRelays: Bool = true) async throws {
         guard lifecycle == .stopped else { return }
         guard !configuration.relays.isEmpty else {
             throw BunkerSignerError.noRelaysConfigured
@@ -232,18 +271,22 @@ public actor BunkerSigner {
         // this one is still loading returns above instead of starting a
         // second listener.
         lifecycle = .starting
+        startCount += 1
+        let start = startCount
+        let sessionsLoad = readStoredSessions()
 
         let signerPubkey: String
         do {
             signerPubkey = try await signerKeys.publicKey()
         } catch {
-            lifecycle = .stopped
+            if isUnderWay(start) {
+                lifecycle = .stopped
+            }
             throw error
         }
 
-        if let stored = try? await sessionStore.loadSessions() {
-            sessions = Dictionary(stored.map { ($0.clientPubkey, $0) }, uniquingKeysWith: { _, newest in newest })
-        }
+        // This waits for a last run that is still winding down as well.
+        await sessionsLoad.value
 
         // URIs issued before the last run ended, if the store keeps them.
         await loadStoredSecretsIfNeeded()
@@ -260,6 +303,9 @@ public actor BunkerSigner {
             }
         }
 
+        // Stopped while all that was going on.
+        guard isUnderWay(start) else { return }
+
         // Listen first, connect second. The subscription attaches to each
         // relay as it comes up, so nothing is gained by waiting for the
         // dials — and a relay that is down takes its whole timeout to say
@@ -267,31 +313,74 @@ public actor BunkerSigner {
         // connected at once.
         lifecycle = .running
         startConsumeLoop(signerPubkey: signerPubkey)
-        await pool.connectAll()
-
-        // `stop()` may have run while the relays were being dialed. Its
-        // disconnect came too early for the connections those dials have
-        // made since.
-        guard running else {
-            await disconnectPoolIfOwn()
-            return
-        }
-
         nip46Logger.info("Bunker signer started", metadata: LogMetadata([
             "signer": signerPubkey.prefix(8).description,
             "relays": String(relays.count),
             "sessions": String(sessions.count)
         ]))
+
+        if waitingForRelays {
+            await connectRelays(of: start)
+        } else {
+            Task { await connectRelays(of: start) }
+        }
+    }
+
+    /// Whether the signer has not been stopped since it was started for the
+    /// `start`th time.
+    private func isUnderWay(_ start: Int) -> Bool {
+        start == startCount && lifecycle != .stopped
+    }
+
+    /// Dials the relays to listen on, and returns when each is up or has
+    /// been given up on.
+    private func connectRelays(of start: Int) async {
+        guard isUnderWay(start) else { return }
+        await pool.connectAll()
+
+        // `stop()` may have run while the relays were being dialed. Its
+        // disconnect came too early for the connections those dials have
+        // made since. If the signer has been started again after that, they
+        // are the new run's.
+        guard start == startCount, lifecycle == .stopped else { return }
+        await windDown { await $0.disconnectPoolIfOwn() }
     }
 
     /// Stops the bunker: pending approvals are denied with an error response
     /// (so clients fail fast instead of timing out), the subscription closes,
     /// and relays disconnect.
+    ///
+    /// When this returns, nothing the signer had begun is under way any
+    /// more, and it writes nothing further to its session store.
     public func stop() async {
-        guard running else { return }
+        guard lifecycle != .stopped else {
+            await windingDown?.value
+            return
+        }
         lifecycle = .stopped
+        await windDown { await $0.finishRun() }
+    }
 
+    /// Does what is left to do after a run, once what was left before that
+    /// is done. See ``windingDown``.
+    private func windDown(_ work: @escaping @Sendable (isolated BunkerSigner) async -> Void) async {
+        let previous = windingDown
+        let task = Task {
+            await previous?.value
+            await work(self)
+        }
+        windingDown = task
+        await task.value
+    }
+
+    /// Finishes what the signer was doing when it was stopped, and lets go
+    /// of its relays.
+    private func finishRun() async {
+        // The request being looked at is seen through. It may be one that
+        // lets a client in, which is then written down before anything else
+        // happens.
         consumeTask?.cancel()
+        await consumeTask?.value
         consumeTask = nil
 
         for task in approvalTimeoutTasks.values {
@@ -309,15 +398,15 @@ public actor BunkerSigner {
         pendingApprovals.removeAll()
         for approval in pending.values {
             await sendResponse(
-                .failure(id: approval.request.clientRequestID, error: "signer stopped"),
+                .refusal(id: approval.request.clientRequestID, .signerStopped),
                 to: approval.request.clientPubkey,
                 scheme: approval.scheme
             )
         }
 
         // And let the answers already on their way get out.
-        for task in requestTasks.values {
-            await task.value
+        while let finish = unfinishedWork.values.first {
+            await finish()
         }
 
         if let requestSubscriptionID {
@@ -326,6 +415,7 @@ public actor BunkerSigner {
         }
 
         await disconnectPoolIfOwn()
+        await lastSave?.value
 
         // Results of signing and decrypting are not kept past the run they
         // were made in.
@@ -427,10 +517,8 @@ public actor BunkerSigner {
     }
 
     private func persistIssuedSecrets() async {
-        do {
-            try await sessionStore.saveIssuedSecrets(Array(issuedSecrets.values))
-        } catch {
-            nip46Logger.error("Failed to persist issued bunker secrets", error: error)
+        await save("issued bunker secrets") {
+            try await $0.sessionStore.saveIssuedSecrets(Array($0.issuedSecrets.values))
         }
     }
 
@@ -442,15 +530,33 @@ public actor BunkerSigner {
     /// are granted to the session. Present the URI's metadata (name, url,
     /// perms) in your UI and only call this after the user confirms.
     ///
+    /// A user who would rather decide each time is taken at their word with
+    /// `grantingRequestedPermissions: false`. What the client asked for is
+    /// recorded in the session's
+    /// ``BunkerClientSession/requestedPermissions`` either way, so that it can
+    /// be offered again later, and granted with
+    /// ``setGrantedPermissions(_:forClient:)``.
+    ///
+    /// - Parameters:
+    ///   - uriString: The client's `nostrconnect://` URI.
+    ///   - grantingRequestedPermissions: Whether the client may do what the URI
+    ///     asks for from now on. If not, it may do nothing without the user
+    ///     being asked, whatever it had been granted in an earlier session.
     /// - Returns: The established session.
     /// - Throws: ``BunkerSignerError/clientUnreachable`` if none of the
     ///   relays the client listens on could be connected to, and
     ///   ``BunkerSignerError/publishFailed`` if the connect response could
     ///   not be delivered to one. Either way no session is left behind: the
     ///   client never heard the answer, so on its side there is no
-    ///   connection.
+    ///   connection. A session it already had stays as it was, less what the
+    ///   user no longer grants it. ``BunkerSignerError/notRunning`` if the
+    ///   signer is not running, or was stopped before the client had a
+    ///   session.
     @discardableResult
-    public func connect(toClient uriString: String) async throws -> BunkerClientSession {
+    public func connect(
+        toClient uriString: String,
+        grantingRequestedPermissions: Bool = true
+    ) async throws -> BunkerClientSession {
         guard running else { throw BunkerSignerError.notRunning }
         guard let uri = NIP46.NostrConnectURI(from: uriString) else {
             throw BunkerSignerError.invalidNostrConnectURI
@@ -464,20 +570,49 @@ public actor BunkerSigner {
                 nip46Logger.warning("Not listening on nostrconnect relay \(relay): \(error.localizedDescription)")
             }
         }
-        await pool.connectAll()
 
         // The client hears nothing that is not sent to one of its own relays.
-        guard await !pool.connectedRelayURLs.isDisjoint(with: uri.relays) else {
+        // One of them is enough: the response goes out again until the client
+        // has been heard from, and by then to the others that have come up.
+        let isReachable = await pool.connectToAnyRelay(of: uri.relays)
+
+        // Stopped while its relays were being dialed. A signer that is not
+        // running lets nobody in, and has nothing more to write down.
+        guard running else {
+            releaseRelays(uri.relays)
+            throw BunkerSignerError.notRunning
+        }
+        guard isReachable else {
             releaseRelays(uri.relays)
             throw BunkerSignerError.clientUnreachable
         }
 
-        let permissions = uri.permissions.map { NIP46.parsePermissions($0).map { $0.toString() } } ?? []
+        // Seen through from here on. Cut off halfway, this would leave a
+        // session for a client that has not heard of it.
+        let session = await seeThrough {
+            await self.link(uri, grantingRequestedPermissions: grantingRequestedPermissions)
+        }.value
+        guard let session else {
+            releaseRelays(uri.relays)
+            throw BunkerSignerError.publishFailed
+        }
+        return session
+    }
+
+    /// Gives the client that presented `uri` a session, and tells it so.
+    ///
+    /// - Returns: The session, or `nil` if the client could not be told. Then
+    ///   it is left with the session it had before, or with none.
+    private func link(
+        _ uri: NIP46.NostrConnectURI,
+        grantingRequestedPermissions: Bool
+    ) async -> BunkerClientSession? {
+        let requested = uri.permissions.map { NIP46.parsePermissions($0).map { $0.toString() } } ?? []
         let metadata = NIP46.ClientMetadata(name: uri.name, url: uri.url, image: uri.image).fitForDisplay
         var session = BunkerClientSession(
             clientPubkey: uri.clientPubkey,
-            grantedPermissions: permissions,
-            requestedPermissions: permissions,
+            grantedPermissions: grantingRequestedPermissions ? requested : [],
+            requestedPermissions: requested,
             name: metadata.name,
             url: metadata.url,
             image: metadata.image,
@@ -485,8 +620,8 @@ public actor BunkerSigner {
             relays: uri.relays.uniqued()
         )
         let previous = sessions[uri.clientPubkey]
-        if let previous {
-            session.grantedPermissions = Array(Set(previous.grantedPermissions + permissions))
+        if let previous, grantingRequestedPermissions {
+            session.grantedPermissions = Array(Set(previous.grantedPermissions + requested))
         }
 
         // In place before the response goes out: the client's first request
@@ -500,11 +635,12 @@ public actor BunkerSigner {
         let acknowledgement = NIP46.Response.success(id: UUID().uuidString, result: uri.secret)
         let delivered = await sendResponse(acknowledgement, to: uri.clientPubkey, scheme: .nip44)
         guard delivered else {
-            sessions[uri.clientPubkey] = previous
-            await persistSessions()
-            releaseRelays(uri.relays)
-            throw BunkerSignerError.publishFailed
+            await restoreSession(previous, of: uri.clientPubkey)
+            return nil
         }
+
+        // Disconnected by the user while the response was on its way.
+        guard let session = sessions[uri.clientPubkey] else { return session }
 
         // A relay took it. Whether the client was listening is another
         // matter, and it cannot ask: the response goes out again until the
@@ -513,6 +649,24 @@ public actor BunkerSigner {
 
         emit(.clientConnected(session))
         return session
+    }
+
+    /// Gives a client the session back it had before it was to be linked
+    /// again, now that this has failed — or none, if it had none.
+    ///
+    /// What the user has decided stands all the same. A permission they did
+    /// not mean to grant any more, or have taken back since, is not granted
+    /// again by a relay that would not take a message; and a client they
+    /// have disconnected meanwhile stays disconnected.
+    private func restoreSession(_ previous: BunkerClientSession?, of clientPubkey: String) async {
+        guard let current = sessions[clientPubkey] else { return }
+
+        sessions[clientPubkey] = previous.map { previous in
+            var session = previous
+            session.grantedPermissions.removeAll { !current.grantedPermissions.contains($0) }
+            return session
+        }
+        await persistSessions()
     }
 
     // MARK: - Approval Decisions
@@ -530,7 +684,9 @@ public actor BunkerSigner {
             throw BunkerSignerError.unknownRequest(requestID)
         }
         cancelApprovalTimeout(for: requestID)
-        await perform(pending.request, scheme: pending.scheme)
+        await seeThrough {
+            await self.perform(pending.request, scheme: pending.scheme)
+        }.value
     }
 
     /// Denies a pending request; the client receives an error response.
@@ -540,11 +696,13 @@ public actor BunkerSigner {
     public func deny(requestID: String) async {
         guard let pending = pendingApprovals.removeValue(forKey: requestID) else { return }
         cancelApprovalTimeout(for: requestID)
-        await sendResponse(
-            .failure(id: pending.request.clientRequestID, error: "user rejected the request"),
-            to: pending.request.clientPubkey,
-            scheme: pending.scheme
-        )
+        _ = await seeThrough {
+            await self.sendResponse(
+                .refusal(id: pending.request.clientRequestID, .declined),
+                to: pending.request.clientPubkey,
+                scheme: pending.scheme
+            )
+        }.value
         emit(.requestDenied(requestID: requestID, clientPubkey: pending.request.clientPubkey))
     }
 
@@ -563,12 +721,20 @@ public actor BunkerSigner {
     // MARK: - Session Management
 
     /// All connected client sessions, most recently active first.
-    public func activeSessions() -> [BunkerClientSession] {
-        sessions.values.sorted { $0.lastActivityAt > $1.lastActivityAt }
+    ///
+    /// A signer that has not been started yet, or is just starting, reads
+    /// them from its session store for this.
+    public func activeSessions() async -> [BunkerClientSession] {
+        await loadStoredSessionsIfNeeded()
+        return sessions.values.sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 
     /// Replaces the granted permissions for a client.
+    ///
+    /// Some kinds of events are put to the user whatever is granted; see
+    /// ``BunkerClientSession/kindsAlwaysAskedAbout``.
     public func setGrantedPermissions(_ permissions: [String], forClient clientPubkey: String) async {
+        await loadStoredSessionsIfNeeded()
         guard var session = sessions[clientPubkey] else { return }
         session.grantedPermissions = permissions
         sessions[clientPubkey] = session
@@ -583,11 +749,39 @@ public actor BunkerSigner {
     /// of, unless the pool is shared
     /// (``BunkerConfiguration/sharesRelayPool``).
     public func revokeSession(clientPubkey: String) async {
+        await loadStoredSessionsIfNeeded()
         guard let session = sessions.removeValue(forKey: clientPubkey) else { return }
         await persistSessions()
         forgetAnswers(givenTo: clientPubkey)
-        cancelPendingApprovals(ofClient: clientPubkey, answering: "unauthorized")
+        cancelPendingApprovals(ofClient: clientPubkey, answering: .unauthorized)
         releaseRelays(session.relays)
+    }
+
+    /// Waits until the sessions the store kept have been read, and has them
+    /// read if nobody has yet.
+    private func loadStoredSessionsIfNeeded() async {
+        while true {
+            let load = storedSessionsLoad ?? readStoredSessions()
+            await load.value
+            // If the signer was started meanwhile, it is reading them anew.
+            if load == storedSessionsLoad { return }
+        }
+    }
+
+    /// Begins to read the sessions the store kept.
+    private func readStoredSessions() -> Task<Void, Never> {
+        let load = Task { [windingDown] in
+            // A run that was stopped may still be letting a client in. And
+            // what has been handed to the store has to be in it before
+            // what is in it counts.
+            await windingDown?.value
+            await lastSave?.value
+
+            guard let stored = try? await sessionStore.loadSessions() else { return }
+            sessions = Dictionary(stored.map { ($0.clientPubkey, $0) }, uniquingKeysWith: { _, newest in newest })
+        }
+        storedSessionsLoad = load
+        return load
     }
 
     /// Takes out of the pool the relays among `candidates` that neither the
@@ -601,10 +795,10 @@ public actor BunkerSigner {
     private func releaseRelays(_ candidates: [String]) {
         guard !configuration.sharesRelayPool, !candidates.isEmpty else { return }
 
-        let outgoing = Array(requestTasks.values)
-        finishOutsideConsumeLoop {
-            for task in outgoing {
-                await task.value
+        let outgoing = Array(unfinishedWork.values)
+        seeThrough {
+            for finish in outgoing {
+                await finish()
             }
             await self.removeUnlistenedRelays(among: candidates)
         }
@@ -638,16 +832,16 @@ public actor BunkerSigner {
     /// prompt left standing could still be approved, and would then be
     /// carried out for a client that is no longer connected.
     ///
-    /// - Parameter error: What to tell the client about each one, or `nil`
+    /// - Parameter reason: What to tell the client about each one, or `nil`
     ///   to tell it nothing — it ended the session itself and is not
     ///   waiting for an answer.
-    private func cancelPendingApprovals(ofClient clientPubkey: String, answering error: String?) {
+    private func cancelPendingApprovals(ofClient clientPubkey: String, answering reason: BunkerRefusal?) {
         for (id, pending) in pendingApprovals where pending.request.clientPubkey == clientPubkey {
             pendingApprovals[id] = nil
             cancelApprovalTimeout(for: id)
-            if let error {
+            if let reason {
                 respond(
-                    .failure(id: pending.request.clientRequestID, error: error),
+                    .refusal(id: pending.request.clientRequestID, reason),
                     to: clientPubkey,
                     scheme: pending.scheme
                 )
@@ -838,14 +1032,13 @@ public actor BunkerSigner {
         }
 
         guard accepted else {
-            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.refusal(id: request.id, .unauthorized), to: clientPubkey, scheme: scheme)
             return
         }
 
         if let secret, hasValidSecret {
             issuedSecrets[secret] = nil
             consumedSecrets.insert(secret)
-            await persistIssuedSecrets()
         }
 
         let requested: [String] = request.params.count > 2
@@ -869,8 +1062,6 @@ public actor BunkerSigner {
             existing.url = metadata?.url ?? existing.url
             existing.image = metadata?.image ?? existing.image
             sessions[clientPubkey] = existing
-            await persistSessions()
-            emit(.clientReconnected(existing))
         } else {
             // Requested permissions are recorded, NOT granted — a client
             // cannot grant itself anything. The user grants via
@@ -885,16 +1076,28 @@ public actor BunkerSigner {
                 preferredScheme: scheme
             )
             sessions[clientPubkey] = session
-            await persistSessions()
-            emit(.clientConnected(session))
         }
+
+        // Written down once all of it is done: a secret that is spent and a
+        // client it did not let in would leave that client out for good.
+        if hasValidSecret {
+            await persistIssuedSecrets()
+        }
+        await persistSessions()
+
+        // The user may have disconnected it in that moment.
+        guard let session = sessions[clientPubkey] else {
+            respond(.refusal(id: request.id, .unauthorized), to: clientPubkey, scheme: scheme)
+            return
+        }
+        emit(isKnownClient ? .clientReconnected(session) : .clientConnected(session))
 
         respond(.success(id: request.id, result: "ack"), to: clientPubkey, scheme: scheme)
     }
 
     private func handleGetPublicKey(_ request: NIP46.Request, from clientPubkey: String, scheme: NIP46EncryptionScheme) async {
         if configuration.requireSessionForPublicKey && sessions[clientPubkey] == nil {
-            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.refusal(id: request.id, .unauthorized), to: clientPubkey, scheme: scheme)
             return
         }
 
@@ -915,7 +1118,7 @@ public actor BunkerSigner {
     /// away from. A client already on them changes nothing.
     private func handleSwitchRelays(_ request: NIP46.Request, from clientPubkey: String, scheme: NIP46EncryptionScheme) {
         guard sessions[clientPubkey] != nil else {
-            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.refusal(id: request.id, .unauthorized), to: clientPubkey, scheme: scheme)
             return
         }
 
@@ -929,7 +1132,7 @@ public actor BunkerSigner {
     /// Ends a client's session at its own request.
     private func handleLogout(_ request: NIP46.Request, from clientPubkey: String, scheme: NIP46EncryptionScheme) async {
         guard let session = sessions[clientPubkey] else {
-            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.refusal(id: request.id, .unauthorized), to: clientPubkey, scheme: scheme)
             return
         }
 
@@ -947,35 +1150,16 @@ public actor BunkerSigner {
 
     private func handleOperation(_ request: NIP46.Request, method: NIP46.Method, from clientPubkey: String, scheme: NIP46EncryptionScheme) {
         guard let session = sessions[clientPubkey] else {
-            respond(.failure(id: request.id, error: "unauthorized"), to: clientPubkey, scheme: scheme)
+            respond(.refusal(id: request.id, .unauthorized), to: clientPubkey, scheme: scheme)
             return
         }
 
-        // Validate parameters STRICTLY before anything touches user keys —
-        // a signer that fills in defaults for malformed requests can be
-        // tricked into signing something the user never saw.
-        var unsignedEvent: NIP46.UnsignedEvent?
-        if method == .signEvent {
-            guard let json = request.params.first,
-                  let data = json.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(NIP46.UnsignedEvent.self, from: data) else {
-                respond(
-                    .failure(id: request.id, error: "invalid sign_event params: expected {kind, content, tags, created_at}"),
-                    to: clientPubkey,
-                    scheme: scheme
-                )
-                return
-            }
-            unsignedEvent = decoded
-        } else {
-            guard request.params.count >= 2, Validation.isValidPublicKey(request.params[0]) else {
-                respond(
-                    .failure(id: request.id, error: "invalid params: expected [pubkey, payload]"),
-                    to: clientPubkey,
-                    scheme: scheme
-                )
-                return
-            }
+        let operation: BunkerOperation
+        do {
+            operation = try BunkerOperation(method: method, params: request.params)
+        } catch {
+            respond(.failure(id: request.id, error: error.message), to: clientPubkey, scheme: scheme)
+            return
         }
 
         let approval = BunkerApprovalRequest(
@@ -986,14 +1170,14 @@ public actor BunkerSigner {
             method: method,
             params: request.params,
             receivedAt: Date(),
-            unsignedEvent: unsignedEvent
+            unsignedEvent: operation.unsignedEvent
         )
 
         if configuration.autoApproveGrantedPermissions,
-           session.hasPermission(for: method, eventKind: unsignedEvent?.kind) {
+           session.hasPermission(for: method, eventKind: operation.eventKind) {
             // Off the consume loop for the same reason responses are: signing
             // goes through the app's key service, which may take its time.
-            finishOutsideConsumeLoop {
+            seeThrough {
                 await self.perform(approval, scheme: scheme)
             }
             return
@@ -1003,7 +1187,7 @@ public actor BunkerSigner {
         let waiting = pendingApprovals.values.count { $0.request.clientPubkey == clientPubkey }
         guard waiting < configuration.maxPendingApprovalsPerClient else {
             respond(
-                .failure(id: request.id, error: "too many requests awaiting approval"),
+                .refusal(id: request.id, .tooManyUndecided),
                 to: clientPubkey,
                 scheme: scheme
             )
@@ -1058,21 +1242,8 @@ public actor BunkerSigner {
             throw BunkerSignerError.unknownRequest(request.id)
         }
 
-        let userPubkey = try await userKeys.publicKey()
-        let event = NostrEvent(
-            pubkey: userPubkey,
-            createdAt: Date(timeIntervalSince1970: TimeInterval(unsigned.created_at)),
-            kind: unsigned.kind,
-            tags: unsigned.tags,
-            content: unsigned.content
-        )
-        let signed = try await userKeys.signEvent(event)
-
-        let data = try JSONEncoder().encode(signed)
-        guard let json = String(data: data, encoding: .utf8) else {
-            throw BunkerSignerError.serializationFailed
-        }
-        return json
+        let event = unsigned.event(by: try await userKeys.publicKey())
+        return try await userKeys.signEvent(event).nip46Result()
     }
 
     // MARK: - Responses
@@ -1093,18 +1264,24 @@ public actor BunkerSigner {
             return
         }
 
-        finishOutsideConsumeLoop {
+        seeThrough {
             await self.sendResponse(response, to: clientPubkey, scheme: scheme)
         }
     }
 
-    /// Runs `work` in a task of its own, kept track of until it finishes.
-    private func finishOutsideConsumeLoop(_ work: @escaping @Sendable () async -> Void) {
+    /// Runs `work` in a task of its own, kept track of until it finishes:
+    /// ``stop()`` waits for it rather than cut it off halfway.
+    @discardableResult
+    private func seeThrough<Value: Sendable>(
+        _ work: @escaping @Sendable () async -> Value
+    ) -> Task<Value, Never> {
         let id = UUID()
-        requestTasks[id] = Task {
-            await work()
-            requestTasks[id] = nil
+        let task = Task {
+            defer { unfinishedWork[id] = nil }
+            return await work()
         }
+        unfinishedWork[id] = { _ = await task.value }
+        return task
     }
 
     /// Encrypts, signs and publishes a response, retrying the publish.
@@ -1199,9 +1376,11 @@ public actor BunkerSigner {
             // client; waiting on the others would only delay the next step.
             let results = await pool.publish(event, until: .firstAcceptance)
             if results.contains(where: { $0.success }) { return }
-            if attempt < attempts {
-                try? await Task.sleep(for: .seconds(Double(attempt)))
-            }
+
+            // `stop()` waits for this, and does not wait for a relay that
+            // may come back.
+            guard running, attempt < attempts else { break }
+            try? await Task.sleep(for: .seconds(Double(attempt)))
         }
         throw BunkerSignerError.publishFailed
     }
@@ -1223,11 +1402,13 @@ public actor BunkerSigner {
     private func timeoutApproval(_ requestID: String) async {
         approvalTimeoutTasks.removeValue(forKey: requestID)
         guard let pending = pendingApprovals.removeValue(forKey: requestID) else { return }
-        await sendResponse(
-            .failure(id: pending.request.clientRequestID, error: "request timed out"),
-            to: pending.request.clientPubkey,
-            scheme: pending.scheme
-        )
+        _ = await seeThrough {
+            await self.sendResponse(
+                .refusal(id: pending.request.clientRequestID, .undecided),
+                to: pending.request.clientPubkey,
+                scheme: pending.scheme
+            )
+        }.value
         emit(.requestTimedOut(pending.request))
     }
 
@@ -1249,11 +1430,34 @@ public actor BunkerSigner {
     }
 
     private func persistSessions() async {
-        do {
-            try await sessionStore.saveSessions(Array(sessions.values))
-        } catch {
-            nip46Logger.error("Failed to persist bunker sessions", error: error)
+        await save("bunker sessions") {
+            try await $0.sessionStore.saveSessions(Array($0.sessions.values))
         }
+    }
+
+    /// Has the session store write something down, once it is done with what
+    /// it was given before.
+    ///
+    /// Each save is of what is current when its turn comes, so the last one
+    /// leaves the newest. A store given two versions at the same time could
+    /// be left with the older: a permission the user has just taken back
+    /// would be there again at the next start, and a used secret let in
+    /// another client.
+    private func save(
+        _ subject: String,
+        _ write: @escaping @Sendable (isolated BunkerSigner) async throws -> Void
+    ) async {
+        let previous = lastSave
+        let save = Task {
+            await previous?.value
+            do {
+                try await write(self)
+            } catch {
+                nip46Logger.error("Failed to persist \(subject)", error: error)
+            }
+        }
+        lastSave = save
+        await save.value
     }
 
     /// Answers relay AUTH challenges with the signer identity. Several

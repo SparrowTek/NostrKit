@@ -331,6 +331,62 @@ struct RelayServiceSocketTests {
 
     // MARK: - Connecting
 
+    @Test("disconnecting ends a handshake that is under way, and the next connect makes its own")
+    func disconnectEndsAHandshake() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+        server.holdHandshakes()
+
+        let service = RelayService(url: url, pingInterval: 0)
+        let connecting = Task { try await service.connect() }
+        #expect(await eventually { server.heldHandshakeCount == 1 })
+
+        // The handshake would be waited for ten seconds.
+        let clock = ContinuousClock()
+        let disconnected = clock.now
+        await service.disconnect()
+        await #expect(throws: (any Error).self) {
+            try await connecting.value
+        }
+        #expect(clock.now - disconnected < .seconds(3))
+
+        // The relay picks up after all, but too late for that one.
+        server.releaseHandshakes()
+        #expect(await service.isConnected == false)
+        try await service.connect()
+        #expect(await service.isConnected)
+        await service.disconnect()
+    }
+
+    @Test("a relay dialed anew while it was still being dialed answers what it is asked")
+    func refreshDuringADial() async throws {
+        let server = try LoopbackRelayServer()
+        let url = try await server.start()
+        defer { server.stop() }
+        let note = try note("worth coming back for", by: KeyPair.generate())
+        server.store([note])
+        server.holdHandshakes()
+
+        let pool = NostrKit.RelayPool()
+        try await pool.addRelay(url: url)
+        await pool.startConnecting()
+        #expect(await eventually { server.heldHandshakeCount > 0 })
+
+        // The app was away, and makes its connections anew.
+        await pool.disconnectAll()
+        await pool.startConnecting()
+        server.releaseHandshakes()
+
+        // The relay answers, and goes on doing so.
+        for _ in 1...2 {
+            let notes = try await pool.fetchEvents(matching: [Filter(kinds: [1])], timeout: 5)
+            #expect(notes.map(\.id) == [note.id])
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        await pool.disconnectAll()
+    }
+
     @Test("connecting does not wait for the relay's information document")
     func connectDoesNotWaitForRelayInformation() async throws {
         // The relay's WebSocket answers at once; its web server never does.

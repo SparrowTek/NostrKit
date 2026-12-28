@@ -199,7 +199,8 @@ public class RemoteSignerManager {
         ///
         /// The default outlasts the minute a ``BunkerSigner`` leaves a prompt
         /// on screen. When the user does not answer it, the signer says so,
-        /// and that should arrive before this gives up waiting for it.
+        /// and that should arrive before this gives up waiting for it. The
+        /// request then fails with the same error, only sooner.
         public var approval: TimeInterval
         
         /// For requests the signer answers by itself: `connect`,
@@ -301,6 +302,15 @@ public class RemoteSignerManager {
     public var retransmission = Retransmission() {
         didSet { retransmissionSettingsChanged() }
     }
+    
+    /// A way to the signer that is tried before the relays, for a signer on
+    /// this device.
+    ///
+    /// It gets everything the app asks for once a pairing exists. What it
+    /// does not answer goes out over the relays as if it had not been there.
+    /// Pairing itself, and what the manager settles with the signer on its
+    /// own account, always happens over relays.
+    public var localTransport: (any NIP46LocalTransport)?
     
     /// How many requests are waiting for the signer's answer.
     ///
@@ -498,21 +508,19 @@ public class RemoteSignerManager {
     ///   - storageNamespace: Tells this manager's saved pairing apart from
     ///     another's — pass one per account to keep several pairings in one
     ///     app. `nil` is the one unnamed pairing every earlier version kept.
-    public init(maxRequestsPerMinute: Int = 30, storageNamespace: String? = nil) {
-        self.relayPool = RelayPool()
-        self.keychain = KeychainWrapper(service: Self.keychainService)
-        self.rateLimiter = SignerRateLimiter(maxRequestsPerMinute: maxRequestsPerMinute)
-        self.maxRequestsPerMinute = maxRequestsPerMinute
-        self.connectionKey = Self.storageKey("signer_connection", namespace: storageNamespace)
-        self.clientKeyKey = Self.storageKey("client_keypair", namespace: storageNamespace)
-        
-        initialLoad = Task { [weak self] in
-            await self?.loadConnection()
-        }
-        followRelayStates()
+    public convenience init(maxRequestsPerMinute: Int = 30, storageNamespace: String? = nil) {
+        self.init(
+            relayPool: RelayPool(),
+            keychain: KeychainWrapper(service: Self.keychainService),
+            maxRequestsPerMinute: maxRequestsPerMinute,
+            storageNamespace: storageNamespace
+        )
     }
     
-    /// Internal initializer for testing.
+    /// Creates a manager on relays and a store of the caller's choosing.
+    ///
+    /// Tests come in here, and find everything as an app does — the read of
+    /// the saved pairing that is under way when this returns included.
     init(
         relayPool: any WalletRelayPool,
         keychain: any WalletStorage,
@@ -525,6 +533,10 @@ public class RemoteSignerManager {
         self.maxRequestsPerMinute = maxRequestsPerMinute
         self.connectionKey = Self.storageKey("signer_connection", namespace: storageNamespace)
         self.clientKeyKey = Self.storageKey("client_keypair", namespace: storageNamespace)
+        
+        initialLoad = Task { [weak self] in
+            await self?.loadConnection()
+        }
         followRelayStates()
     }
     
@@ -555,7 +567,10 @@ public class RemoteSignerManager {
     ///     `bunker://` URI says nothing about the client, so without this
     ///     the signer can only show the user an anonymous key.
     ///
-    /// - Throws: `NIP46.NIP46Error` if connection fails
+    /// - Throws: `NIP46.NIP46Error.unauthorized` if the signer does not take
+    ///   the link; another `NIP46.NIP46Error` if the connection fails for
+    ///   another reason. A signer may also leave a link that has been used
+    ///   before without an answer, and then this is `.timeout`
     ///
     /// ## Example
     ///
@@ -592,7 +607,7 @@ public class RemoteSignerManager {
             // Listening before the relays are dialed: each is asked for the
             // signer's responses the moment it connects, and the connect
             // request goes out as soon as one of them has.
-            try await subscribeToResponses(signerPubkey: bunkerURI.signerPubkey)
+            try await subscribeToResponses(signerPubkey: bunkerURI.signerPubkey, clientKeyPair: clientKP)
             await relayPool.connectToAnyRelay()
             
             // Send connect request
@@ -612,7 +627,10 @@ public class RemoteSignerManager {
             // A signer accepts with "ack", or by echoing the secret. Anything
             // else is not an acceptance, whether or not it names an error.
             guard let result = response.result, result == "ack" || result == bunkerURI.secret else {
-                throw NIP46.NIP46Error.connectionFailed(response.error ?? "The signer did not accept the connection")
+                nip46Logger.warning("The signer did not accept the connection", metadata: LogMetadata([
+                    "reason": response.error ?? "none given"
+                ]))
+                throw response.error { _ in .unauthorized } ?? .unauthorized
             }
             
             // Create and store connection
@@ -729,7 +747,10 @@ public class RemoteSignerManager {
     ///   - timeout: Maximum time to wait in seconds (default: 300 = 5 minutes)
     ///   - alias: Optional human-readable name for this connection
     ///
-    /// - Throws: `NIP46.NIP46Error.timeout` if no connection is established
+    /// - Throws: `NIP46.NIP46Error.timeout` if no connection is established;
+    ///   `NIP46.NIP46Error.connectionFailed`, at once, for a URI this manager
+    ///   does not have the key of — one made by another manager, or before
+    ///   ``logout()`` — because no answer to it could be read
     ///
     /// ## Example
     ///
@@ -744,8 +765,9 @@ public class RemoteSignerManager {
         timeout: TimeInterval = 300,
         alias: String? = nil
     ) async throws {
-        guard let clientKP = clientKeyPair else {
-            throw NIP46.NIP46Error.connectionFailed("Client keypair not initialized")
+        await initialLoad?.value
+        guard let clientKP = clientKeyPair, clientKP.publicKey == uri.clientPubkey else {
+            throw NIP46.NIP46Error.connectionFailed("The key this link was made with is not this manager's")
         }
         
         connectionState = .waitingForSigner
@@ -797,7 +819,7 @@ public class RemoteSignerManager {
             )
             
             // Subscribe to responses from this signer
-            try await subscribeToResponses(signerPubkey: connectEvent.pubkey)
+            try await subscribeToResponses(signerPubkey: connectEvent.pubkey, clientKeyPair: clientKP)
             
             // Get the user's public key
             let userPubkey = try await requestUserPublicKey(
@@ -807,6 +829,9 @@ public class RemoteSignerManager {
             connection.userPubkey = userPubkey
             self.userPublicKey = userPubkey
             
+            // The connection and the key it was made with are in use, and
+            // stored, together.
+            clientKeyPair = clientKP
             activeConnection = connection
             await saveConnection()
             await saveClientKeyPair()
@@ -879,12 +904,16 @@ public class RemoteSignerManager {
     /// Telling the signer is best effort — it may be unreachable, or not
     /// know the method. Forgetting the pairing does not depend on it.
     ///
+    /// - Parameter tellingSigner: Whether the signer is told, which is waited
+    ///   for. There is no point in it when the signer has said that it does
+    ///   not know this client (`NIP46.NIP46Error.unauthorized`).
+    ///
     /// - Throws: An error from the Keychain if the stored pairing could not
     ///   be deleted. The connection is closed and forgotten in memory either
     ///   way.
-    public func logout() async throws {
+    public func logout(tellingSigner: Bool = true) async throws {
         await initialLoad?.value
-        if let (connection, clientKP) = try? ensureConnected() {
+        if tellingSigner, let (connection, clientKP) = try? ensureConnected() {
             _ = try? await sendRequest(
                 NIP46.logoutRequest(),
                 signerPubkey: connection.signerPubkey,
@@ -975,7 +1004,7 @@ public class RemoteSignerManager {
             // The first relay to connect is enough to go on, and none at all
             // does not stand in the way either: the pairing is up, and the
             // relays go on being dialed.
-            try await subscribeToResponses(signerPubkey: connection.signerPubkey)
+            try await subscribeToResponses(signerPubkey: connection.signerPubkey, clientKeyPair: clientKP)
             await relayPool.connectToAnyRelay()
             
             connectionState = .connected
@@ -1020,8 +1049,9 @@ public class RemoteSignerManager {
             
             // The pool sends its subscriptions again on a new connection.
             // One that was lost altogether is made anew.
-            if isReadyForRequests, responseSubscription == nil, let connection = activeConnection {
-                try? await subscribeToResponses(signerPubkey: connection.signerPubkey)
+            if isReadyForRequests, responseSubscription == nil,
+               let connection = activeConnection, let clientKP = clientKeyPair {
+                try? await subscribeToResponses(signerPubkey: connection.signerPubkey, clientKeyPair: clientKP)
             }
             // What the relay coming back has already sent again is not sent
             // a second time.
@@ -1083,7 +1113,7 @@ public class RemoteSignerManager {
             
             // Re-subscribe to responses, then reconnect to relays: the ping
             // goes out as soon as one of them is up.
-            try await subscribeToResponses(signerPubkey: connection.signerPubkey)
+            try await subscribeToResponses(signerPubkey: connection.signerPubkey, clientKeyPair: clientKP)
             await relayPool.connectToAnyRelay()
             
             // Verify connection with ping
@@ -1145,8 +1175,8 @@ public class RemoteSignerManager {
             timeout: timeout,
             countsAsPending: countsAsPending
         )
-        if let error = response.error {
-            throw NIP46.NIP46Error.methodNotSupported(error)
+        if let error = response.error(or: NIP46.NIP46Error.methodNotSupported) {
+            throw error
         }
         
         guard let relays = NIP46.relays(fromSwitchRelaysResult: response.result),
@@ -1278,7 +1308,12 @@ public class RemoteSignerManager {
     ///
     /// - Returns: The fully signed `NostrEvent`
     ///
-    /// - Throws: `NIP46.NIP46Error.signingFailed` if signing fails
+    /// - Throws: `NIP46.NIP46Error`: `.declined` if the signer's user said
+    ///   no; `.timeout` if nobody decided, whether the signer kept quiet or
+    ///   said so, and `.signerDisconnected` if it was stopped before
+    ///   anybody had — the event can be put to it again; `.unauthorized` if
+    ///   the signer does not know this app any more; `.signingFailed` if
+    ///   signing fails
     ///
     /// ## Example
     ///
@@ -1292,22 +1327,16 @@ public class RemoteSignerManager {
     /// // signed.sig is now populated
     /// ```
     public func signEvent(_ event: NIP46.UnsignedEvent, timeout: TimeInterval? = nil) async throws -> NostrEvent {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
+        let userPubkey = activeConnection?.userPubkey
         
         isLoading = true
         defer { isLoading = false }
         
         let request = try NIP46.signEventRequest(event: event)
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
-        if let error = response.error {
-            throw NIP46.NIP46Error.signingFailed(error)
+        if let error = response.error(or: NIP46.NIP46Error.signingFailed) {
+            throw error
         }
         
         guard let signedEventJSON = response.result,
@@ -1324,7 +1353,7 @@ public class RemoteSignerManager {
         // refusing those would refuse events the user did mean to sign.
         guard (try? KeyPair.verifyEvent(signedEvent)) == true,
               signedEvent.kind == event.kind,
-              connection.userPubkey.map({ $0 == signedEvent.pubkey }) ?? true else {
+              userPubkey.map({ $0 == signedEvent.pubkey }) ?? true else {
             throw NIP46.NIP46Error.signingFailed("The signer returned an event other than the one it was asked to sign")
         }
         
@@ -1352,22 +1381,14 @@ public class RemoteSignerManager {
     /// print("User pubkey: \(pubkey)")
     /// ```
     public func getPublicKey(timeout: TimeInterval? = nil) async throws -> String {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
-        
         isLoading = true
         defer { isLoading = false }
         
         let request = NIP46.getPublicKeyRequest()
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
-        if let error = response.error {
-            throw NIP46.NIP46Error.connectionFailed(error)
+        if let error = response.error(or: NIP46.NIP46Error.connectionFailed) {
+            throw error
         }
         
         guard let pubkey = response.result, Validation.isValidPublicKey(pubkey) else {
@@ -1388,18 +1409,19 @@ public class RemoteSignerManager {
     ///
     /// - Throws: `NIP46.NIP46Error` if the ping fails
     public func ping(timeout: TimeInterval? = nil) async throws -> Bool {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
-        
         let request = NIP46.pingRequest()
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
         return response.result == "pong"
+    }
+    
+    /// Whether the signer answers over ``localTransport``.
+    ///
+    /// A signer on this device need not be the one the app is paired with.
+    /// This asks it for a sign of life, and nobody else: nothing goes out
+    /// over the relays, whatever comes of it.
+    public func isReachableLocally() async -> Bool {
+        await localResponse(to: NIP46.pingRequest())?.result == "pong"
     }
     
     // MARK: - Encryption Operations
@@ -1414,24 +1436,17 @@ public class RemoteSignerManager {
     ///
     /// - Returns: The encrypted ciphertext
     ///
-    /// - Throws: `NIP46.NIP46Error.encryptionFailed` if encryption fails
+    /// - Throws: `NIP46.NIP46Error.encryptionFailed` if encryption fails, and
+    ///   what ``signEvent(_:timeout:)`` throws when it is not carried out
     public func nip04Encrypt(plaintext: String, recipientPubkey: String, timeout: TimeInterval? = nil) async throws -> String {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
-        
         isLoading = true
         defer { isLoading = false }
         
         let request = NIP46.nip04EncryptRequest(thirdPartyPubkey: recipientPubkey, plaintext: plaintext)
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
-        if let error = response.error {
-            throw NIP46.NIP46Error.encryptionFailed(error)
+        if let error = response.error(or: NIP46.NIP46Error.encryptionFailed) {
+            throw error
         }
         
         guard let ciphertext = response.result else {
@@ -1451,24 +1466,17 @@ public class RemoteSignerManager {
     ///
     /// - Returns: The decrypted plaintext
     ///
-    /// - Throws: `NIP46.NIP46Error.decryptionFailed` if decryption fails
+    /// - Throws: `NIP46.NIP46Error.decryptionFailed` if decryption fails, and
+    ///   what ``signEvent(_:timeout:)`` throws when it is not carried out
     public func nip04Decrypt(ciphertext: String, senderPubkey: String, timeout: TimeInterval? = nil) async throws -> String {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
-        
         isLoading = true
         defer { isLoading = false }
         
         let request = NIP46.nip04DecryptRequest(thirdPartyPubkey: senderPubkey, ciphertext: ciphertext)
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
-        if let error = response.error {
-            throw NIP46.NIP46Error.decryptionFailed(error)
+        if let error = response.error(or: NIP46.NIP46Error.decryptionFailed) {
+            throw error
         }
         
         guard let plaintext = response.result else {
@@ -1488,24 +1496,17 @@ public class RemoteSignerManager {
     ///
     /// - Returns: The encrypted ciphertext
     ///
-    /// - Throws: `NIP46.NIP46Error.encryptionFailed` if encryption fails
+    /// - Throws: `NIP46.NIP46Error.encryptionFailed` if encryption fails, and
+    ///   what ``signEvent(_:timeout:)`` throws when it is not carried out
     public func nip44Encrypt(plaintext: String, recipientPubkey: String, timeout: TimeInterval? = nil) async throws -> String {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
-        
         isLoading = true
         defer { isLoading = false }
         
         let request = NIP46.nip44EncryptRequest(thirdPartyPubkey: recipientPubkey, plaintext: plaintext)
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
-        if let error = response.error {
-            throw NIP46.NIP46Error.encryptionFailed(error)
+        if let error = response.error(or: NIP46.NIP46Error.encryptionFailed) {
+            throw error
         }
         
         guard let ciphertext = response.result else {
@@ -1525,24 +1526,17 @@ public class RemoteSignerManager {
     ///
     /// - Returns: The decrypted plaintext
     ///
-    /// - Throws: `NIP46.NIP46Error.decryptionFailed` if decryption fails
+    /// - Throws: `NIP46.NIP46Error.decryptionFailed` if decryption fails, and
+    ///   what ``signEvent(_:timeout:)`` throws when it is not carried out
     public func nip44Decrypt(ciphertext: String, senderPubkey: String, timeout: TimeInterval? = nil) async throws -> String {
-        let (connection, clientKP) = try ensureConnected()
-        try enforceRateLimit()
-        
         isLoading = true
         defer { isLoading = false }
         
         let request = NIP46.nip44DecryptRequest(thirdPartyPubkey: senderPubkey, ciphertext: ciphertext)
-        let response = try await sendRequest(
-            request,
-            signerPubkey: connection.signerPubkey,
-            clientKeyPair: clientKP,
-            timeout: timeout
-        )
+        let response = try await perform(request, timeout: timeout)
         
-        if let error = response.error {
-            throw NIP46.NIP46Error.decryptionFailed(error)
+        if let error = response.error(or: NIP46.NIP46Error.decryptionFailed) {
+            throw error
         }
         
         guard let plaintext = response.result else {
@@ -1672,11 +1666,80 @@ public class RemoteSignerManager {
             clientKeyPair: clientKeyPair
         )
         guard let pubkey = response.result, Validation.isValidPublicKey(pubkey) else {
-            throw NIP46.NIP46Error.connectionFailed(
-                response.error ?? "The signer did not say whose key it signs with"
-            )
+            throw response.error(or: NIP46.NIP46Error.connectionFailed)
+                ?? .connectionFailed("The signer did not say whose key it signs with")
         }
         return pubkey
+    }
+    
+    /// Has the signer carry out what the app asked for: over
+    /// ``localTransport`` if that brings an answer, over the relays if not.
+    private func perform(_ request: NIP46.Request, timeout: TimeInterval?) async throws -> NIP46.Response {
+        let signerPubkey = activeConnection?.signerPubkey
+        if let response = await localResponse(to: request) {
+            return response
+        }
+        try Task.checkCancellation()
+        
+        let (connection, clientKP) = try ensureConnected()
+        // Asking locally can take seconds, and somebody can have signed out
+        // and in again by then. What was to be signed as one of them is not
+        // for the other's signer.
+        guard connection.signerPubkey == signerPubkey else {
+            throw NIP46.NIP46Error.signerDisconnected
+        }
+        
+        // The limit is there for the relays' sake: what does not go through
+        // them is not counted.
+        try enforceRateLimit()
+        
+        return try await sendRequest(
+            request,
+            signerPubkey: connection.signerPubkey,
+            clientKeyPair: clientKP,
+            timeout: timeout
+        )
+    }
+    
+    /// The signer's answer to `request` over ``localTransport``, if there is
+    /// one and it holds up.
+    private func localResponse(to request: NIP46.Request) async -> NIP46.Response? {
+        guard let localTransport, let connection = activeConnection, let clientKP = clientKeyPair,
+              let requestEvent = try? NIP46.createRequestEvent(
+                  request: request,
+                  signerPubkey: connection.signerPubkey,
+                  clientKeyPair: clientKP
+              ),
+              let answer = await localTransport.answer(to: requestEvent),
+              let response = authenticResponse(
+                  in: answer,
+                  signerPubkey: connection.signerPubkey,
+                  clientSecret: clientKP.privateKey
+              ),
+              response.id == request.id,
+              // Not an answer yet, and the one that follows it would have no
+              // way to get here.
+              !response.isAuthChallenge else { return nil }
+        
+        lastResponseAt = Date()
+        return response
+    }
+    
+    /// The response in `event`, if the signer wrote it.
+    ///
+    /// Being able to decrypt an event proves nothing about who wrote it:
+    /// requests and responses are encrypted under the same key, so whoever
+    /// carries them can hand the client its own request back.
+    private func authenticResponse(
+        in event: NostrEvent,
+        signerPubkey: String,
+        clientSecret: String
+    ) -> NIP46.Response? {
+        guard event.pubkey == signerPubkey,
+              event.kind == EventKind.remoteSigningRequest.rawValue,
+              (try? KeyPair.verifyEvent(event)) == true else { return nil }
+        
+        return try? NIP46.parseResponseEvent(event: event, clientSecret: clientSecret, signerPubkey: signerPubkey)
     }
     
     private func enforceRateLimit() throws {
@@ -1690,9 +1753,11 @@ public class RemoteSignerManager {
     /// One subscription serves every request for the connection's lifetime.
     /// Responses are matched to waiting requests by id — no per-request
     /// subscription churn against the relays.
-    private func subscribeToResponses(signerPubkey: String) async throws {
-        guard let clientKP = clientKeyPair else { return }
-
+    ///
+    /// - Parameter clientKeyPair: The key the requests are made with. The
+    ///   signer answers to that one, whichever this manager has come to hold
+    ///   in the meantime.
+    private func subscribeToResponses(signerPubkey: String, clientKeyPair: KeyPair) async throws {
         // Cancel existing subscription
         responseListenerTask?.cancel()
         responseListenerTask = nil
@@ -1705,13 +1770,13 @@ public class RemoteSignerManager {
         let filter = Filter(
             authors: [signerPubkey],
             kinds: [EventKind.remoteSigningRequest.rawValue],
-            p: [clientKP.publicKey]
+            p: [clientKeyPair.publicKey]
         )
 
         let subscription = try await relayPool.walletSubscribe(filters: [filter], id: nil)
         responseSubscription = subscription.id
 
-        let clientSecret = clientKP.privateKey
+        let clientSecret = clientKeyPair.privateKey
         responseListenerTask = Task { [weak self] in
             for await event in subscription.events {
                 guard let self else { return }
@@ -1726,19 +1791,12 @@ public class RemoteSignerManager {
 
     /// Routes one incoming event to the request waiting on it.
     private func routeResponseEvent(_ event: NostrEvent, signerPubkey: String, clientSecret: String) {
-        // From the signer, and provably so. The subscription asks for this
-        // author alone, but a relay sends what it pleases, and being able to
-        // decrypt an event proves nothing about who wrote it: requests and
-        // responses are encrypted under the same key, so a relay can hand the
-        // client its own request back.
-        guard event.pubkey == signerPubkey,
-              event.kind == EventKind.remoteSigningRequest.rawValue,
-              (try? KeyPair.verifyEvent(event)) == true else { return }
-
-        guard let response = try? NIP46.parseResponseEvent(
-            event: event,
-            clientSecret: clientSecret,
-            signerPubkey: signerPubkey
+        // The subscription asks for this author alone, but a relay sends what
+        // it pleases.
+        guard let response = authenticResponse(
+            in: event,
+            signerPubkey: signerPubkey,
+            clientSecret: clientSecret
         ) else { return }
 
         // The signer is there. A pairing that was resumed without a word to
@@ -1837,7 +1895,7 @@ public class RemoteSignerManager {
         // The standing response subscription must be live before the request
         // goes out, or a fast signer's response can slip past us.
         if responseSubscription == nil {
-            try await subscribeToResponses(signerPubkey: signerPubkey)
+            try await subscribeToResponses(signerPubkey: signerPubkey, clientKeyPair: clientKeyPair)
         }
 
         let requestID = request.id
@@ -2101,10 +2159,11 @@ public class RemoteSignerManager {
         activeConnection = connection
         userPublicKey = connection.userPubkey
         
-        // Try to load client keypair
-        if let clientKP = try? await loadClientKeyPair() {
-            self.clientKeyPair = clientKP
-        }
+        // Not over a key that is in use already. An app that makes a link as
+        // soon as it has a manager gets there first, and that link — which a
+        // signer may have by now — is worth nothing without its key.
+        guard clientKeyPair == nil, let stored = try? await loadClientKeyPair(), clientKeyPair == nil else { return }
+        clientKeyPair = stored
     }
     
     private func saveConnection() async {

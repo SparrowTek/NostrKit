@@ -94,6 +94,11 @@ public actor RelayPool {
         
         /// Statistics for this relay
         public var stats: RelayStatistics = RelayStatistics()
+
+        /// Whether the relay is being dialed and can be counted on to be up
+        /// in a moment. One that could not be reached the last time either
+        /// cannot.
+        var isExpected: Bool { state == .connecting && failureCount == 0 }
     }
     
     /// Relay connection states
@@ -237,6 +242,14 @@ public actor RelayPool {
     /// still running until it notices the old stream end, and by then it no
     /// longer speaks for the relay.
     private var currentMonitors: [String: UUID] = [:]
+
+    /// Identifies the dial by which each relay is to be connected.
+    ///
+    /// A relay can be disconnected and dialed again while it is still being
+    /// dialed, as when an app returns to the foreground in that moment. The
+    /// earlier dial is under way until its connection says how it went, and
+    /// by then it no longer speaks for the relay.
+    private var currentDials: [String: UUID] = [:]
 
     /// Pending reconnection backoff tasks per relay URL. Tracked so an
     /// intentional disconnect, relay removal, or explicit connect can cancel
@@ -441,6 +454,7 @@ public actor RelayPool {
         // we've removed it, and kill any pending reconnect timer.
         monitorTasks.removeValue(forKey: url)?.cancel()
         currentMonitors.removeValue(forKey: url)
+        currentDials.removeValue(forKey: url)
         reconnectTasks.removeValue(forKey: url)?.cancel()
         intentionallyDisconnected.remove(url)
         unprovenConnections[url] = nil
@@ -491,6 +505,52 @@ public actor RelayPool {
             return
         }
 
+        let attempt = await beginDialing(url)
+        try await dial(url, as: attempt, over: connection)
+    }
+
+    /// Begins to connect to relays of the pool, without waiting for any.
+    ///
+    /// When this returns, the relays count as being dialed, and what is asked
+    /// of the pool next waits for their answers too, as
+    /// ``PoolSubscription/hasReceivedStoredEvents`` describes. It is the call
+    /// for an app that has come back to the foreground and wants to know what
+    /// is new:
+    ///
+    /// ```swift
+    /// await pool.disconnectAll()
+    /// await pool.startConnecting()
+    /// let notes = try await pool.fetchEvents(matching: filters, patience: 1)
+    /// ```
+    ///
+    /// ``connectAll()`` would have the app wait for the slowest relay first.
+    /// Called in a task of its own, it may not have begun by the time of the
+    /// fetch, which would then take the first relay to be up for the only one.
+    ///
+    /// A relay that is connected, or is being dialed already, is left alone.
+    /// One that cannot be reached is tried again as after any failed dial.
+    ///
+    /// - Parameter relayURLs: The relays to connect to, or `nil` for all of
+    ///   them. One that is not in the pool is passed over.
+    public func startConnecting(to relayURLs: [String]? = nil) async {
+        for url in relayURLs ?? Array(relays.keys) {
+            guard let relay = relays[url] else { continue }
+            intentionallyDisconnected.remove(url)
+            guard relay.state != .connected, relay.state != .connecting else { continue }
+
+            let attempt = await beginDialing(url)
+            Task { [weak self] in
+                try? await self?.dial(url, as: attempt, over: relay.connection)
+            }
+        }
+    }
+
+    /// Marks the relay at `url` as being dialed, for everyone who looks and
+    /// for the subscriptions that are waiting for it.
+    ///
+    /// - Returns: What identifies the dial that is to follow; see
+    ///   ``currentDials``.
+    private func beginDialing(_ url: String) async -> UUID {
         // `.reconnecting` means a backoff timer is pending, not a live dial —
         // the caller wants a connection NOW, so cancel the timer and dial.
         reconnectTasks.removeValue(forKey: url)?.cancel()
@@ -503,11 +563,29 @@ public actor RelayPool {
         // reconnect timer behind for a connection that is about to be up.
         currentMonitors.removeValue(forKey: url)
 
+        let attempt = UUID()
+        currentDials[url] = attempt
         mutateRelay(url) { $0.state = .connecting }
+        await expectOnSubscriptions(url)
+        return attempt
+    }
 
+    /// Dials a relay that has been marked as being dialed, and sees to
+    /// everything that depends on how that goes.
+    ///
+    /// - Parameter attempt: What ``beginDialing(_:)`` returned for this dial.
+    private func dial(_ url: String, as attempt: UUID, over connection: any RelayConnection) async throws {
         do {
             await connection.setAuthenticator(authenticator)
             try await connection.connect()
+
+            // The stream of the connection just made, taken here rather than
+            // when its monitor gets to run. By then it could be a later
+            // connection's — and cancelling a task ends the stream it is
+            // reading, so a monitor reading its successor's stream would
+            // take it down the moment it was replaced, leaving the relay
+            // connected and silent.
+            let messages = await connection.messages
 
             // The relay can have been taken out of the pool while it was
             // being dialed — and put back, as another connection. Either
@@ -517,12 +595,19 @@ public actor RelayPool {
                 throw NostrError.notFound(resource: "Relay with URL \(url)")
             }
 
-            // Or the caller disconnected it while it was being dialed, which
-            // the dial itself took no notice of. It was asked to stay down.
+            // Or the caller disconnected it while it was being dialed, just
+            // as the relay picked up. It was asked to stay down.
             guard !intentionallyDisconnected.contains(url) else {
                 await connection.disconnect()
-                mutateRelay(url) { $0.state = .disconnected }
                 throw RelayError.notConnected
+            }
+
+            // Or it was disconnected and is being dialed again. That dial
+            // sees to the relay; two of them would each start a monitor, on
+            // what may be one stream.
+            guard currentDials[url] == attempt else {
+                try await waitForInFlightDial(url: url)
+                return
             }
 
             // Connected from here on, and announced as such a little further
@@ -540,14 +625,6 @@ public actor RelayPool {
             // (if any) has already exited because its message stream finished
             // when the prior connection dropped; we cancel defensively in case
             // it was still in-flight.
-            //
-            // The monitor is handed the stream of the connection just made
-            // rather than left to ask for "the" stream when it gets to run.
-            // By then that could be a later connection's — and cancelling a
-            // task ends the stream it is reading, so a monitor reading its
-            // successor's stream would take it down the moment it was
-            // replaced, leaving the relay connected and silent.
-            let messages = await connection.messages
             let monitor = UUID()
             currentMonitors[url] = monitor
             monitorTasks[url]?.cancel()
@@ -580,11 +657,19 @@ public actor RelayPool {
             guard relays[url]?.connection === connection,
                   !intentionallyDisconnected.contains(url) else { throw error }
 
+            // Nor is one that was disconnected and is being dialed again:
+            // how that goes is what counts, for whoever asked for this too.
+            guard currentDials[url] == attempt else {
+                try await waitForInFlightDial(url: url)
+                return
+            }
+
             mutateRelay(url) {
                 $0.state = .failed
                 $0.lastError = error
                 $0.failureCount += 1
             }
+            await stopExpectingOnSubscriptions(url)
 
             // Update health score
             await updateHealthScore(for: url, eventType: .connectionFailure)
@@ -598,12 +683,30 @@ public actor RelayPool {
         }
     }
 
+    /// Tells the subscriptions that are for the relay at `url` that it is
+    /// being dialed: what it has stored is on its way too, and whoever waits
+    /// for the stored events waits for those as well.
+    private func expectOnSubscriptions(_ url: String) async {
+        guard let relay = relays[url], relay.isExpected else { return }
+        for subscription in subscriptions.values where subscription.reads(from: relay) {
+            await subscription.relayIsBeingDialed(url)
+        }
+    }
+
+    /// Tells the subscriptions that the relay at `url` is not going to be up
+    /// after all.
+    private func stopExpectingOnSubscriptions(_ url: String) async {
+        for subscription in subscriptions.values {
+            await subscription.relayWasNotReached(url)
+        }
+    }
+
     /// Waits for an in-flight dial on `url` to resolve.
     ///
     /// Returns once the relay reaches `.connected`; throws the dial's error if
     /// it resolves to a failure, or `RelayError.timeout` if it never resolves
     /// within the deadline. Sleeping yields the actor, so the owning dial makes
-    /// progress while callers wait.
+    /// progress while callers wait. A caller that is cancelled waits no longer.
     private func waitForInFlightDial(url: String, deadline: Duration = .seconds(15)) async throws {
         let clock = ContinuousClock()
         let start = clock.now
@@ -613,7 +716,7 @@ public actor RelayPool {
             case .connected:
                 return
             case .connecting, .reconnecting:
-                try? await Task.sleep(for: .milliseconds(100))
+                try await Task.sleep(for: .milliseconds(100))
             case .failed, .disconnected:
                 throw relays[url]?.lastError ?? RelayError.notConnected
             case nil:
@@ -645,15 +748,16 @@ public actor RelayPool {
 
         // Mark BEFORE tearing down the socket: the monitor observes the
         // stream finishing and must already know this drop is deliberate.
+        // And settle everything else before suspending, too. The relay can
+        // be connected again meanwhile, by someone who has to find it
+        // disconnected, and whose dial this must not write over.
         intentionallyDisconnected.insert(url)
         reconnectTasks.removeValue(forKey: url)?.cancel()
         unprovenConnections[url] = nil
-
-        await connection.disconnect()
         mutateRelay(url) { $0.state = .disconnected }
-        
+
         // Clean up any pending OK responses
-        if let pendingResponses = pendingOKResponses[url] {
+        if let pendingResponses = pendingOKResponses.removeValue(forKey: url) {
             for (_, continuation) in pendingResponses {
                 continuation.resume(returning: PublishResult(
                     relay: url,
@@ -662,9 +766,13 @@ public actor RelayPool {
                     error: RelayError.notConnected
                 ))
             }
-            pendingOKResponses.removeValue(forKey: url)
         }
-        
+
+        await connection.disconnect()
+        if intentionallyDisconnected.contains(url) {
+            await stopExpectingOnSubscriptions(url)
+        }
+
         await delegate?.relayPool(self, didDisconnectFrom: url)
     }
     
@@ -857,7 +965,8 @@ public actor RelayPool {
             id: id ?? UUID().uuidString,
             filters: filters,
             pool: self,
-            relayURLs: scope
+            relayURLs: scope,
+            expecting: relays.values.filter(\.isExpected)
         )
 
         // An id that is taken changes hands, as it does on a relay, where a
@@ -879,6 +988,17 @@ public actor RelayPool {
         return subscription
     }
     
+    /// Whether a relay that `subscription` is for is up, or may well be in a
+    /// moment: it has not failed since it was last reached, and is not kept
+    /// down on purpose.
+    func mayAnswer(_ subscription: PoolSubscription) -> Bool {
+        relays.values.contains { relay in
+            subscription.reads(from: relay)
+                && relay.failureCount == 0
+                && !intentionallyDisconnected.contains(relay.url)
+        }
+    }
+
     /// Closes a subscription
     /// - Parameter id: The subscription ID to close
     public func closeSubscription(id: String) async {
@@ -1409,6 +1529,10 @@ public actor PoolSubscription {
     /// The relays this subscription's `REQ` is open on, and for each whether
     /// it has sent everything it had stored (its `EOSE`).
     private var relaySubscriptions: [String: Bool] = [:]
+
+    /// The relays this subscription is about to be open on: they are being
+    /// dialed, and its `REQ` goes out to each as soon as it is up.
+    private var expectedRelays: Set<String>
     private var seenEventIds: Set<String> = []
     private var seenEventOrder: [String] = []
     private let eventSubject = AsyncStream<NostrEvent>.makeStream()
@@ -1440,16 +1564,24 @@ public actor PoolSubscription {
     /// a subscription made while offline has not finished loading, it has
     /// not started — and goes back to `false` while a relay that reconnected
     /// sends its stored events again.
+    ///
+    /// A relay that is being dialed counts as one the subscription is open
+    /// on: it is about to be. Right after an app was opened, the first relay
+    /// to be up would otherwise speak for all of them. The exception is a
+    /// relay that could not be reached the last time either. One that is
+    /// down is dialed over and over, and would be waited for every time.
     public var hasReceivedStoredEvents: Bool {
-        !relaySubscriptions.isEmpty && relaySubscriptions.values.allSatisfy { $0 }
+        !relaySubscriptions.isEmpty && expectedRelays.isEmpty && relaySubscriptions.values.allSatisfy { $0 }
     }
 
     /// Waits until every relay this subscription is open on has sent the
     /// events it had stored.
     ///
     /// That is the moment a first load is complete: what arrives on
-    /// ``events`` afterwards is new. A relay that disconnects before it is
-    /// done, or turns the subscription down, is not waited for.
+    /// ``events`` afterwards is new. A relay that is being dialed is waited
+    /// for, as ``hasReceivedStoredEvents`` describes. A relay that
+    /// disconnects before it is done, that cannot be reached, or that turns
+    /// the subscription down, is not.
     ///
     /// - Parameter timeout: The longest to wait, in seconds, or `nil` to wait
     ///   for as long as it takes.
@@ -1483,7 +1615,8 @@ public actor PoolSubscription {
     ///
     /// Returns when every relay the subscription is open on has sent what it
     /// had stored — or, once the first of them has, when `patience` more
-    /// seconds have passed. `timeout` bounds the whole wait, as it does in
+    /// seconds have passed. `timeout` bounds the whole wait, and a relay that
+    /// is being dialed counts, as they do in
     /// ``waitForStoredEvents(timeout:)``.
     ///
     /// For reads a person is waiting on: most relays answer within a few
@@ -1502,6 +1635,53 @@ public actor PoolSubscription {
         let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         let remaining = timeout.map { max($0 - elapsedSeconds, 0) } ?? patience
         return await waitForStoredEvents(timeout: min(patience, remaining))
+    }
+
+    /// Waits for the stored events of several subscriptions — one question,
+    /// asked of several pools — as
+    /// ``waitForStoredEvents(timeout:patienceAfterFirst:)`` does for one:
+    /// once a relay has sent what it had stored for any of them, all the
+    /// others get `patience` more seconds.
+    ///
+    /// - Returns: Whether every relay had answered by the time of the return.
+    static func waitForStoredEvents(
+        of subscriptions: [PoolSubscription],
+        timeout: TimeInterval,
+        patienceAfterFirst patience: TimeInterval
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .wait(seconds: timeout)
+        let isAnswered = await withTaskGroup(of: Bool.self) { group in
+            for subscription in subscriptions {
+                group.addTask { await subscription.waitForFirstStoredEvents(timeout: timeout) }
+            }
+            // One that ends without an answer leaves the others to wait for.
+            for await isAnswered in group where isAnswered {
+                group.cancelAll()
+                return true
+            }
+            return false
+        }
+        guard isAnswered else { return false }
+
+        let left = min(.wait(seconds: patience), clock.now.duration(to: deadline))
+        return await withTaskGroup(of: Bool.self) { group in
+            for subscription in subscriptions {
+                group.addTask {
+                    // Nobody to wait for, in a pool whose relays are all
+                    // down: that is as much of an answer as there will be.
+                    guard await subscription.mayBeAnswered else { return true }
+                    return await subscription.waitForStoredEvents(timeout: left / .seconds(1))
+                }
+            }
+            return await group.reduce(true) { $0 && $1 }
+        }
+    }
+
+    /// Whether there is a relay that may still answer: one this subscription
+    /// is open on, or could be in a moment.
+    private var mayBeAnswered: Bool {
+        get async { await pool?.mayAnswer(self) ?? false }
     }
 
     /// Whether any relay has sent all its stored events.
@@ -1567,17 +1747,43 @@ public actor PoolSubscription {
 
     // MARK: Relays
 
-    init(id: String, filters: [Filter], pool: RelayPool, relayURLs: Set<String>? = nil) {
+    /// - Parameter relays: The relays of the pool that are being dialed at
+    ///   the moment. Those the subscription is for are waited for like the
+    ///   ones it is open on.
+    init(
+        id: String,
+        filters: [Filter],
+        pool: RelayPool,
+        relayURLs: Set<String>? = nil,
+        expecting relays: [RelayPool.Relay] = []
+    ) {
         self.id = id
         self.filters = filters
         self.pool = pool
         self.relayURLs = relayURLs
+        expectedRelays = Set(relays.filter { Self.isRequest(for: relayURLs, meantFor: $0) }.map(\.url))
     }
 
     /// Whether this subscription's `REQ` belongs on `relay`: one of the
     /// relays it names, or, if it names none, any relay that is read from.
     nonisolated func reads(from relay: RelayPool.Relay) -> Bool {
+        Self.isRequest(for: relayURLs, meantFor: relay)
+    }
+
+    private static func isRequest(for relayURLs: Set<String>?, meantFor relay: RelayPool.Relay) -> Bool {
         relayURLs?.contains(relay.url) ?? (relay.metadata?.read ?? true)
+    }
+
+    /// A relay this subscription is for has begun to be dialed.
+    func relayIsBeingDialed(_ url: String) {
+        guard !isClosed, relaySubscriptions[url] == nil else { return }
+        expectedRelays.insert(url)
+    }
+
+    /// A relay that was being dialed is not going to be up, or not now.
+    func relayWasNotReached(_ url: String) {
+        guard expectedRelays.remove(url) != nil else { return }
+        resumeWaitersIfStoredEventsReceived()
     }
 
     func subscribeToRelays(_ urls: [String]) async {
@@ -1595,8 +1801,13 @@ public actor PoolSubscription {
     func attachRelay(_ url: String) async {
         guard relayURLs?.contains(url) ?? true else { return }
         guard let pool = pool else { return }
-        guard let relay = await pool.getRelay(url),
-              relay.state == .connected else { return }
+        guard let relay = await pool.getRelay(url), relay.state == .connected else {
+            // Up a moment ago, and gone again.
+            relayWasNotReached(url)
+            return
+        }
+        // Nobody would ever close it there.
+        guard !isClosed else { return }
 
         // Awaited from before the `REQ` goes out. The send suspends, and a
         // relay's answer can be handled before it returns; marking the relay
@@ -1604,12 +1815,21 @@ public actor PoolSubscription {
         // in, and leave the subscription waiting for one that had been and
         // gone.
         relaySubscriptions[url] = false
+        expectedRelays.remove(url)
         do {
             try await relay.connection.subscribe(id: id, filters: filters)
         } catch {
             subscriptionLogger.warning("Failed to subscribe to \(url): \(error)")
             relaySubscriptions.removeValue(forKey: url)
             resumeWaitersIfStoredEventsReceived()
+        }
+
+        // Closed while the `REQ` was on its way: the relay was told before
+        // it had heard of the subscription, and has to be told again — but
+        // not if the id has passed to another subscription since, which is
+        // the one it would close.
+        if isClosed, await !pool.hasSubscription(id: id) {
+            try? await relay.connection.closeSubscription(id: id)
         }
     }
 
@@ -1700,6 +1920,7 @@ public actor PoolSubscription {
 
     func removeRelay(url: String) async {
         relaySubscriptions.removeValue(forKey: url)
+        expectedRelays.remove(url)
         resumeWaitersIfStoredEventsReceived()
     }
 
@@ -1749,6 +1970,11 @@ extension RelayPool {
     /// Gets a relay by URL (internal use)
     func getRelay(_ url: String) -> Relay? {
         relays[url]
+    }
+
+    /// Whether a subscription is open under `id` (internal use)
+    func hasSubscription(id: String) -> Bool {
+        subscriptions[id] != nil
     }
 }
 

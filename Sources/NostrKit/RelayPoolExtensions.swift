@@ -77,6 +77,59 @@ extension RelayPool {
         }.events
     }
     
+    /// Fetches the events the relays of several pools have stored for
+    /// `filters`, as if the pools were one.
+    ///
+    /// For an app that keeps relays in pools of their own, by what they are
+    /// for, and has a question whose answer may be on any of them:
+    ///
+    /// ```swift
+    /// let notes = try await RelayPool.fetchEvents(
+    ///     matching: [Filter(authors: [author], kinds: [EventKind.textNote.rawValue], limit: 50)],
+    ///     from: [ownRelays, authorsRelays],
+    ///     patience: 1
+    /// )
+    /// ```
+    ///
+    /// It waits the way ``fetchEvents(matching:timeout:patience:)`` does:
+    /// once the first relay has sent everything it has, the others get
+    /// `patience` more seconds, whichever pool they are in. A pool without a
+    /// relay that can be reached is not waited for then.
+    ///
+    /// - Parameters:
+    ///   - filters: The filters to match
+    ///   - pools: The pools to ask. One that has no relays is passed over.
+    ///   - timeout: The longest the whole fetch waits, in seconds
+    ///   - patience: How long the remaining relays are waited for after the
+    ///     first has finished, in seconds
+    /// - Returns: The matching events received in time, each once
+    /// - Throws: `NostrError.notFound` if none of the pools has a relay, or
+    ///   `CancellationError` if the calling task was cancelled
+    public static func fetchEvents(
+        matching filters: [Filter],
+        from pools: [RelayPool],
+        timeout: TimeInterval = 5,
+        patience: TimeInterval
+    ) async throws -> [NostrEvent] {
+        var asked: [(pool: RelayPool, subscription: PoolSubscription)] = []
+        for pool in pools {
+            guard let subscription = try? await pool.subscribe(filters: filters) else { continue }
+            asked.append((pool, subscription))
+        }
+        guard !asked.isEmpty else {
+            throw NostrError.notFound(resource: "No relays in any of the pools")
+        }
+
+        let subscriptions = asked.map(\.subscription)
+        let events = try await collectEvents(of: asked) {
+            await PoolSubscription.waitForStoredEvents(of: subscriptions, timeout: timeout, patienceAfterFirst: patience)
+        }.events
+
+        // Each pool delivers an event once; two of them can have the same one.
+        var seen = Set<EventID>()
+        return events.filter { seen.insert($0.id).inserted }
+    }
+
     /// Fetches the events relays have stored that match `filters`, and says
     /// whether that is all of them.
     ///
@@ -134,23 +187,43 @@ extension RelayPool {
         } else {
             try await subscribe(filters: filters)
         }
-        let events = await subscription.events
-        // A task of its own, not this one's child: it ends when the stream
-        // does, and must not be cut short by a cancellation that still has
-        // delivered events to hand back.
-        let collecting = Task {
-            await events.reduce(into: [NostrEvent]()) { $0.append($1) }
+        return try await Self.collectEvents(of: [(self, subscription)]) {
+            await isDone(subscription)
+        }
+    }
+
+    /// Collects what `subscriptions` deliver until `isDone` returns, and
+    /// closes them.
+    private static func collectEvents(
+        of subscriptions: [(pool: RelayPool, subscription: PoolSubscription)],
+        until isDone: () async -> Bool
+    ) async throws -> (events: [NostrEvent], isComplete: Bool) {
+        // Tasks of their own, not this one's children: each ends when its
+        // stream does, and must not be cut short by a cancellation that
+        // still has delivered events to hand back.
+        var collecting: [Task<[NostrEvent], Never>] = []
+        for (_, subscription) in subscriptions {
+            let events = await subscription.events
+            collecting.append(Task {
+                await events.reduce(into: []) { $0.append($1) }
+            })
         }
         
-        let isComplete = await isDone(subscription)
+        let isComplete = await isDone()
         
-        // Closing ends the stream once everything delivered so far has been
+        // Closing ends a stream once everything delivered so far has been
         // read, so nothing that arrived is lost. It is done from a task that
         // cannot be cancelled: relays are told `CLOSE` even if the caller
         // has stopped waiting.
-        let id = subscription.id
-        await Task { await closeSubscription(id: id) }.value
-        let collected = await collecting.value
+        await Task {
+            for (pool, subscription) in subscriptions {
+                await pool.closeSubscription(id: subscription.id)
+            }
+        }.value
+        var collected: [NostrEvent] = []
+        for task in collecting {
+            collected += await task.value
+        }
         
         try Task.checkCancellation()
         return (collected, isComplete)

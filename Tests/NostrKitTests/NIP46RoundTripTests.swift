@@ -197,10 +197,142 @@ struct NIP46RoundTripTests {
         }
 
         let unsigned = NIP46.UnsignedEvent(kind: 1, content: "should be denied", tags: [])
-        await #expect(throws: (any Error).self) {
+        let error = await #expect(throws: NIP46.NIP46Error.self) {
             _ = try await harness.manager.signEvent(unsigned)
         }
+        #expect(isDeclined(error))
         await denier.value
+    }
+
+    private func isDeclined(_ error: NIP46.NIP46Error?) -> Bool {
+        if case .declined? = error { true } else { false }
+    }
+
+    private func isTimeout(_ error: NIP46.NIP46Error?) -> Bool {
+        if case .timeout? = error { true } else { false }
+    }
+
+    private func isUnauthorized(_ error: NIP46.NIP46Error?) -> Bool {
+        if case .unauthorized? = error { true } else { false }
+    }
+
+    @Test("a prompt nobody answered is not a refusal: the request fails like one the signer never answered, only sooner")
+    func undecidedRequestTimesOut() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"], approvalTimeout: 0.3)
+        )
+        try await connect(harness)
+        let manager = harness.manager
+        let user = harness.userKeyPair
+
+        #expect(isTimeout(await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "nobody is looking", tags: []))
+        }))
+        #expect(isTimeout(await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await manager.nip44Encrypt(plaintext: "hello", recipientPubkey: user.publicKey)
+        }))
+        let ciphertext = try user.encryptNIP44(message: "hello", to: user.publicKey)
+        #expect(isTimeout(await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await manager.nip44Decrypt(ciphertext: ciphertext, senderPubkey: user.publicKey)
+        }))
+    }
+
+    @Test("a request the user is not even shown, for all the others in front of them, is not refused either")
+    func tooManyRequestsAtOnce() async throws {
+        let harness = try await makeHarness(
+            configuration: BunkerConfiguration(relays: ["wss://bus.test"], maxPendingApprovalsPerClient: 1)
+        )
+        try await connect(harness)
+        let manager = harness.manager
+
+        let first = Task {
+            try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "in front of the user", tags: []))
+        }
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 1 })
+
+        let error = await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "one too many", tags: []))
+        }
+        #expect(isTimeout(error))
+        first.cancel()
+        _ = try? await first.value
+    }
+
+    @Test("a signer that is stopped with a request in front of its user has not refused it")
+    func signerStopsBeforeTheUserDecides() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let manager = harness.manager
+
+        let signing = Task {
+            try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "undecided", tags: []))
+        }
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 1 })
+        await harness.signer.stop()
+
+        let error = await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await signing.value
+        }
+        guard case .signerDisconnected? = error else {
+            Issue.record("Not a signer that went away: \(String(describing: error))")
+            return
+        }
+    }
+
+    @Test("an app the signer's user has disconnected is told so, whatever it asks for")
+    func disconnectedAtTheSigner() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let manager = harness.manager
+        let client = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+
+        // One is in front of the user when they do it.
+        let waiting = Task {
+            try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "under way", tags: []))
+        }
+        #expect(await eventually { await harness.signer.pendingApprovalRequests().count == 1 })
+        await harness.signer.revokeSession(clientPubkey: client)
+
+        #expect(isUnauthorized(await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await waiting.value
+        }))
+        #expect(isUnauthorized(await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "still here?", tags: []))
+        }))
+        #expect(isUnauthorized(await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await manager.nip44Decrypt(ciphertext: "anything", senderPubkey: harness.userKeyPair.publicKey)
+        }))
+    }
+
+    @Test("a link the signer does not take is not mistaken for a signer that is not there")
+    func linkThatIsNoGood() async throws {
+        let harness = try await makeHarness()
+        let link = "bunker://\(harness.signerKeyPair.publicKey)?relay=wss://bus.test&secret=made-up"
+
+        let error = await #expect(throws: NIP46.NIP46Error.self) {
+            try await harness.manager.connect(bunkerURI: link)
+        }
+        #expect(isUnauthorized(error))
+        #expect(harness.manager.activeConnection == nil)
+    }
+
+    @Test("what a signer says in words of its own reaches the app in those words")
+    func refusalInOtherWords() async throws {
+        let (manager, signer, _, clientPubkey) = try await makeScriptedConnection()
+
+        let signing = Task {
+            try await manager.signEvent(NIP46.UnsignedEvent(kind: 1, content: "a note", tags: []))
+        }
+        let request = try #require(try await signer.nextRequest())
+        try await signer.respond(.failure(id: request.request.id, error: "Not on a Sunday"), to: clientPubkey)
+
+        let error = await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await signing.value
+        }
+        guard case .signingFailed("Not on a Sunday")? = error else {
+            Issue.record("The signer's words were lost: \(String(describing: error))")
+            return
+        }
     }
 
     @Test("nip44 encryption round-trips: manager encrypts, third party reads")
@@ -788,6 +920,26 @@ struct NIP46RoundTripTests {
         let clientPubkeys = await harness.signer.activeSessions().map(\.clientPubkey)
         #expect(clientPubkeys.count == 1)
         #expect(!clientPubkeys.contains(firstClientPubkey))
+    }
+
+    @Test("logout from a signer that does not know the client any more says nothing to it, and forgets the pairing all the same")
+    func logoutWithoutAGoodbye() async throws {
+        let harness = try await makeHarness()
+        try await connect(harness)
+        let clientPubkey = try #require(await harness.signer.activeSessions().first?.clientPubkey)
+        await harness.signer.revokeSession(clientPubkey: clientPubkey)
+        let refusal = await #expect(throws: NIP46.NIP46Error.self) {
+            _ = try await harness.manager.getPublicKey()
+        }
+        #expect(isUnauthorized(refusal))
+        let sent = await harness.bus.published.count { $0.pubkey == clientPubkey }
+
+        try await harness.manager.logout(tellingSigner: false)
+
+        #expect(await harness.bus.published.count { $0.pubkey == clientPubkey } == sent)
+        #expect(harness.manager.connectionState == .disconnected)
+        #expect(harness.manager.activeConnection == nil)
+        #expect(await harness.storage.storedKeys.isEmpty)
     }
 
     // MARK: - What the client tells the signer, and the relays

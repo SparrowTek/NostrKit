@@ -7,7 +7,7 @@
       "location" : "https://github.com/SparrowTek/CoreNostr.git",
       "state" : {
         "branch" : "main",
-        "revision" : "47a9e99689727cc44d4432db280d608aa2b136ff"
+        "revision" : "4f19c3da27991a0f7e91c85471a53ee3dabc749f"
       }
     },
     {
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-asn1.git",
       "state" : {
-        "revision" : "811e7af3a1829600a9bc34e03ff70d2e849c28c7",
-        "version" : "1.7.6"
+        "revision" : "298eca20ac3bff311aea140d21ee221f1cc04460",
+        "version" : "1.8.1"
       }
     },
     {

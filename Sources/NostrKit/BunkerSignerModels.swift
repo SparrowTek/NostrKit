@@ -112,7 +112,8 @@ public struct BunkerClientSession: Codable, Sendable, Identifiable, Equatable {
 
     /// Permissions the user granted this client (raw `method[:kind]` strings,
     /// e.g. `"sign_event:1"`, `"nip44_encrypt"`). Only granted permissions
-    /// auto-approve; everything else prompts.
+    /// auto-approve; everything else prompts, and so does what is in
+    /// ``kindsAlwaysAskedAbout``.
     public var grantedPermissions: [String]
 
     /// Permissions the client asked for (from `connect` params or a
@@ -190,11 +191,24 @@ public struct BunkerClientSession: Codable, Sendable, Identifiable, Equatable {
         self.preferredScheme = try container.decode(NIP46EncryptionScheme.self, forKey: .preferredScheme)
     }
 
+    /// The kinds of events no permission covers. Whatever a client has been
+    /// granted, the user is asked about each one of these:
+    ///
+    /// - 62, a request to vanish (NIP-62). It has relays delete everything
+    ///   its author ever published, and cannot be taken back.
+    /// - 24133, the messages of NIP-46 itself. Whoever has those signed can
+    ///   speak for the signer, to every client it has.
+    public static let kindsAlwaysAskedAbout: Set<Int> = [62, EventKind.remoteSigningRequest.rawValue]
+
     /// Whether the granted permissions cover `method` (and, for
     /// `sign_event`, the specific event kind).
+    ///
+    /// `sign_event` without a kind covers every kind there is, except for
+    /// ``kindsAlwaysAskedAbout``.
     public func hasPermission(for method: NIP46.Method, eventKind: Int? = nil) -> Bool {
         switch method {
         case .signEvent:
+            if let eventKind, Self.kindsAlwaysAskedAbout.contains(eventKind) { return false }
             if grantedPermissions.contains("sign_event") { return true }
             guard let eventKind else { return false }
             return grantedPermissions.contains("sign_event:\(eventKind)")
@@ -506,6 +520,61 @@ public struct BunkerConfiguration: Sendable {
         self.connectAcknowledgementRepeat = connectAcknowledgementRepeat
         self.issuedSecretLifetime = issuedSecretLifetime
         self.sharesRelayPool = sharesRelayPool
+    }
+}
+
+// MARK: - Refusals
+
+/// Why a ``BunkerSigner`` does not do what a client asks, in the words it
+/// tells the client.
+///
+/// NIP-46 has a field for an error and leaves it to the signer what to put
+/// there. A client that does not know the words cannot tell somebody saying
+/// no from nobody saying anything, and gives up on a request it only had to
+/// make again. ``RemoteSignerManager`` knows these.
+enum BunkerRefusal: String {
+    /// The user was asked, and said no.
+    case declined = "user rejected the request"
+
+    /// The user was asked, and had not answered when the prompt was taken
+    /// down (``BunkerConfiguration/approvalTimeout``).
+    case undecided = "request timed out"
+
+    /// The user was not asked: they have as many requests from this client
+    /// in front of them as it may make at a time
+    /// (``BunkerConfiguration/maxPendingApprovalsPerClient``).
+    case tooManyUndecided = "too many requests awaiting approval"
+
+    /// The signer was stopped before the user had answered.
+    case signerStopped = "signer stopped"
+
+    /// The client is not connected, or not any more. To `connect`: the
+    /// secret is not one that lets a client in, or not any more.
+    case unauthorized = "unauthorized"
+}
+
+extension NIP46.Response {
+    /// The answer to a request that is not carried out.
+    static func refusal(id: String, _ reason: BunkerRefusal) -> NIP46.Response {
+        .failure(id: id, error: reason.rawValue)
+    }
+
+    /// What to throw for the request this answers, or `nil` if it was
+    /// carried out.
+    ///
+    /// - Parameter failure: The error for a reason that is not one of the
+    ///   signer's known ones, made from its words
+    func error(or failure: (String) -> NIP46.NIP46Error) -> NIP46.NIP46Error? {
+        guard let error else { return nil }
+        return switch BunkerRefusal(rawValue: error) {
+        case .declined: .declined
+        // Nobody has decided. To the caller that is the same as no answer
+        // at all: the request can be made again.
+        case .undecided, .tooManyUndecided: .timeout
+        case .signerStopped: .signerDisconnected
+        case .unauthorized: .unauthorized
+        case nil: failure(error)
+        }
     }
 }
 

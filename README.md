@@ -433,6 +433,8 @@ let payment = try await wallet.payInvoice(invoice)
 print("Paid, preimage \(payment.preimage)")
 ```
 
+A signer that is an app on the same device can answer while it is closed. `RemoteSignerManager.localTransport` takes a way to it that does not lead through relays, and `BunkerResponder` answers on the signer's side with nothing but the key and the permissions granted so far.
+
 The articles in the documentation catalog go through both in full: *Getting Started with Remote Signing*, *Getting Started with Nostr Wallet Connect* and *Handling Payment Errors*.
 
 ### Encryption Manager

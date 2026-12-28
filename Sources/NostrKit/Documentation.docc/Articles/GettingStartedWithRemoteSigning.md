@@ -513,6 +513,8 @@ try await signerManager.logout()
 
 After `logout()` there is nothing for `reconnect()` to restore. Connecting again takes a new `bunker://` or `nostrconnect://` URI, and gets a new client key.
 
+`logout()` waits up to five seconds for the signer to acknowledge it. Once the user has disconnected the app in the signer, a `BunkerSigner` answers whatever the app asks for with `NIP46Error.unauthorized`. There is nothing left to tell it then: forget the pairing with `logout(tellingSigner: false)`.
+
 ## Reconnection
 
 A relay that drops is dialed again by itself, the subscription the signer's answers arrive on is put back on it, and requests that are waiting go on waiting. Nothing has to be done for that.
@@ -577,6 +579,49 @@ A signer that already handled the id answers with what it answered before (``Bun
 
 `pendingRequestCount` and `lastResponseAt` tell an app whether the signer is keeping something waiting, so that it can offer to open the signer app.
 
+## A Signer on the Same Device
+
+All of the above still has the person open the signer whenever something is to be signed. No relay can wake a suspended app. The system can: on iOS, an app that asks for a signature with another app's CryptoTokenKit token has the system launch that app's token extension, whether or not the app itself is running.
+
+NostrKit leaves the platform's part to the two apps and does the rest.
+
+### On the client's side
+
+Wrap the way to the signer in a ``NIP46LocalTransport`` and hand it to the manager:
+
+```swift
+struct TokenTransport: NIP46LocalTransport {
+    func answer(to request: NostrEvent) async -> NostrEvent? {
+        // Hand the encoded event to the signer's token, and decode what comes back.
+        // Return nil if there is no token, or it has no answer.
+        nil
+    }
+}
+
+signerManager.localTransport = TokenTransport()
+```
+
+Every request is then offered to it first, and goes over the relays only if it comes back without an answer. It is the same request either way: signed by the client, encrypted to the signer. An answer that is not from the signer, or is to something else, counts as none. Pairing, `reconnect()` and `logout()` always go over the relays.
+
+The transport is waited for, so one that can get stuck has to give up by itself.
+
+There may be a signer on the device that is not the one the app is paired with. `isReachableLocally()` tells: it asks for a sign of life this way, and never over the relays.
+
+### On the signer's side
+
+The process that is launched has no relays and nobody to ask. ``BunkerResponder`` answers with the key and what the user has allowed so far, which the signer app has to leave where the extension can read it:
+
+```swift
+let responder = BunkerResponder(signerKeyPair: keyPair, sessions: sessions)
+let answer = responder.answer(to: request)
+```
+
+It does what a session's `grantedPermissions` cover, and stays silent about the rest: an unknown client, an operation that was not allowed, a request to connect or log out. The client then sends the request over the relays, where the signer app finds it when it is opened, and can ask.
+
+Some events are never signed without asking, here or by a ``BunkerSigner``, whatever a client was allowed: ``BunkerClientSession/kindsAlwaysAskedAbout`` lists them. A request to vanish (NIP-62) is one. It has relays delete everything its author published.
+
+> Important: Read the sessions anew for every request. What the user takes back from a client must not be there for the next one.
+
 ## Error Handling
 
 ### NIP-46 Errors
@@ -605,10 +650,15 @@ func handleSigningError(_ error: Error) {
         showAlert("Decryption failed: \(reason)")
         
     case .timeout:
-        showAlert("Request timed out. Is your signer online?")
+        // The signer is not there, or nobody decided in time.
+        showAlert("Nobody has answered. Open your signer and try again.")
+        
+    case .declined:
+        showAlert("The request was declined in your signer")
         
     case .unauthorized:
-        showAlert("Not authorized for this operation")
+        // Disconnected at the signer, or a link that is no good any more.
+        showAlert("Your signer is not connected to this app. Connect again.")
         
     case .methodNotSupported(let method):
         showAlert("Your signer doesn't support: \(method)")
@@ -632,6 +682,8 @@ func handleSigningError(_ error: Error) {
     }
 }
 ```
+
+What a signer says when it does not carry something out is up to the signer: NIP-46 has a field for it, and no codes. `RemoteSignerManager` knows the words of a ``BunkerSigner``, and with those it tells a request somebody turned down (`.declined`) from one nobody got round to (`.timeout`, or `.signerDisconnected` when the signer was stopped first). The first is an answer. The others are none, and the request can be made again. Any other signer's words come with `.signingFailed`, `.encryptionFailed` or `.decryptionFailed`.
 
 ## Best Practices
 
@@ -663,7 +715,7 @@ func signWithTimeout(_ event: NIP46.UnsignedEvent) async throws -> NostrEvent {
     do {
         return try await signerManager.signEvent(event)
     } catch NIP46.NIP46Error.timeout {
-        // Signer might be offline or slow
+        // The signer might be offline, or its user busy with something else
         showAlert("Your signer isn't responding. Please check it's running.")
         throw MyError.signerOffline
     }

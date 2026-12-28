@@ -157,6 +157,8 @@ struct FeedView: View {
 - <doc:GettingStartedWithRemoteSigning>
 - ``RemoteSignerManager``
 - ``BunkerSigner``
+- ``BunkerResponder``
+- ``NIP46LocalTransport``
 - ``BunkerConfiguration``
 - ``BunkerClientSession``
 - ``BunkerSessionStore``

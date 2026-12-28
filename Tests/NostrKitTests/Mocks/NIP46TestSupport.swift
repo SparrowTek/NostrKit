@@ -202,6 +202,9 @@ actor NIP46RelayBus: WalletRelayPool {
         connectsBeforeHolding = oneRelayUp
     }
 
+    /// How many calls of `connectAll()` are waiting to be released.
+    var heldConnectionCount: Int { heldConnects.count }
+
     func releaseConnections() {
         holdsConnections = false
         for held in heldConnects {

@@ -493,6 +493,55 @@ struct NIP46SleepingSignerTests {
         await harness.stop()
     }
 
+    // MARK: - A new pairing while an old one is still saved
+
+    @Test("A link made before the saved pairing has been read keeps its key, and the pairing it leads to is the one that is saved")
+    func newPairingOverASavedOne() async throws {
+        let harness = try await makePairedHarness()
+        let earlierClient = try await harness.clientPubkey()
+        await harness.manager.disconnect()
+
+        // The app was deleted and installed again. What it kept in the Keychain is still
+        // there, and the first thing the user does is sign in: the link is made without a
+        // pause after the manager is.
+        let reinstalled = harness.relaunchedManager()
+        let uri = try reinstalled.createNostrConnectURI(relays: [harness.url], name: "Test Client")
+        #expect(uri.clientPubkey != earlierClient)
+
+        let waiting = Task { try await reinstalled.waitForConnection(uri: uri, timeout: 8) }
+        #expect(await eventually(timeout: 5) { await reinstalled.connectionState == .waitingForSigner })
+        try await harness.signer.connect(toClient: uri.toString())
+        try await waiting.value
+
+        #expect(reinstalled.connectionState == .connected)
+        #expect(reinstalled.userPublicKey == harness.userPubkey)
+        await harness.signer.setGrantedPermissions(["sign_event:1"], forClient: uri.clientPubkey)
+        #expect(try await reinstalled.signEvent(note()).pubkey == harness.userPubkey)
+        await reinstalled.disconnect()
+
+        // The next launch picks up the new pairing, with the key that belongs to it.
+        let relaunched = harness.relaunchedManager()
+        #expect(try await relaunched.resume())
+        #expect(try await relaunched.signEvent(note("again")).pubkey == harness.userPubkey)
+        await relaunched.disconnect()
+        await harness.stop()
+    }
+
+    @Test("A link this manager did not make is not waited for")
+    func linkWithAnotherKey() async throws {
+        let harness = try await makeHarness()
+        let stranger = harness.relaunchedManager()
+        let uri = try stranger.createNostrConnectURI(relays: [harness.url])
+        _ = try harness.manager.createNostrConnectURI(relays: [harness.url])
+
+        // The signer would answer a key this manager does not have.
+        await #expect(throws: NIP46.NIP46Error.self) {
+            try await harness.manager.waitForConnection(uri: uri, timeout: 2)
+        }
+        #expect(harness.manager.connectionState == .disconnected)
+        await harness.stop()
+    }
+
     // MARK: - Relays that drop
 
     @Test("When the relay hangs up, the pairing stays up, says the relay is gone, and is back on it without being asked")
@@ -770,6 +819,20 @@ struct NIP46SleepingSignerTests {
         // And the sender's own copy is read back through the signer.
         let (own, _) = try await NIP17.receiveDirectMessage(try #require(wraps.last), signer: harness.manager)
         #expect(own.content == "sealed far away")
+        await harness.stop()
+    }
+
+    @Test("A long follow list is signed, though it does not fit into the 64 KB a request used to be limited to")
+    func longFollowListThroughARemoteSigner() async throws {
+        let harness = try await makePairedHarness()
+        await harness.signer.setGrantedPermissions(["sign_event:3"], forClient: try await harness.clientPubkey())
+        let follows = (1...3_000).map { ["p", String(format: "%064x", $0)] }
+
+        let signed = try await harness.manager.signEvent(NIP46.UnsignedEvent(kind: 3, content: "", tags: follows))
+
+        #expect(signed.tags == follows)
+        #expect(signed.pubkey == harness.userPubkey)
+        #expect(try KeyPair.verifyEvent(signed))
         await harness.stop()
     }
 }

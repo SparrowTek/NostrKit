@@ -14,17 +14,26 @@ public typealias WebSocketStream = AsyncThrowingStream<URLSessionWebSocketTask.M
 /// allowing you to use async/await patterns to handle incoming messages.
 /// It automatically manages the WebSocket task lifecycle and message reception.
 ///
-/// All stored properties are immutable after `init`, so the type is
-/// genuinely thread-safe without any `@unchecked Sendable` escape hatch —
-/// the receive loop runs on URLSession's delegate queue and only touches
-/// `Sendable` state (`continuation` and `task`).
+/// All stored properties are immutable after `init`, or kept behind a
+/// `Mutex`, so the type is genuinely thread-safe without any `@unchecked
+/// Sendable` escape hatch — the receive loop runs on URLSession's delegate
+/// queue and only touches `Sendable` state (`continuation` and `task`).
 final class SocketStream: AsyncSequence, Sendable {
     typealias AsyncIterator = WebSocketStream.Iterator
     typealias Element = URLSessionWebSocketTask.Message
+    typealias PongHandler = @Sendable ((any Error)?) -> Void
+
+    /// The pings that have not been answered yet.
+    private struct Pings {
+        var handlers: [UUID: PongHandler] = [:]
+        /// Whether the socket is closed, and answers no ping any more.
+        var isClosed = false
+    }
 
     private let stream: WebSocketStream
     private let continuation: WebSocketStream.Continuation
     private let task: URLSessionWebSocketTask
+    private let pings = Mutex(Pings())
 
     init(task: URLSessionWebSocketTask) {
         let (stream, continuation) = WebSocketStream.makeStream()
@@ -37,6 +46,7 @@ final class SocketStream: AsyncSequence, Sendable {
 
     deinit {
         continuation.finish()
+        giveUpOnPings()
     }
 
     func makeAsyncIterator() -> AsyncIterator {
@@ -49,18 +59,45 @@ final class SocketStream: AsyncSequence, Sendable {
 
     /// Sends a WebSocket ping frame. The handler receives `nil` once the pong
     /// arrives, or the underlying error if the socket is dead or the handshake
-    /// never completed. URLSession guarantees the handler fires exactly once —
-    /// including with an error when the task is cancelled mid-ping — which is
-    /// what makes ping usable both as a connect confirmation and a keepalive.
-    func ping(_ handler: @escaping @Sendable (Error?) -> Void) {
-        task.sendPing { error in
-            handler(error)
+    /// never completed.
+    ///
+    /// The handler fires exactly once, which is what makes ping usable both
+    /// as a connect confirmation and a keepalive. URLSession alone does not
+    /// see to that: of a task that is cancelled in the middle of its
+    /// handshake, nothing more is heard. ``cancel()`` speaks for it.
+    func ping(_ handler: @escaping PongHandler) {
+        let ping = UUID()
+        let isClosed = pings.withLock { pings in
+            if !pings.isClosed {
+                pings.handlers[ping] = handler
+            }
+            return pings.isClosed
+        }
+        guard !isClosed else {
+            handler(URLError(.cancelled))
+            return
+        }
+
+        task.sendPing { [weak self] error in
+            self?.pings.withLock { $0.handlers.removeValue(forKey: ping) }?(error)
         }
     }
 
     func cancel() async throws {
         task.cancel(with: .goingAway, reason: nil)
         continuation.finish()
+        giveUpOnPings()
+    }
+
+    /// Tells whoever is waiting for a pong that none is coming, now or later.
+    private func giveUpOnPings() {
+        let handlers = pings.withLock { pings in
+            defer { pings = Pings(isClosed: true) }
+            return pings.handlers.values
+        }
+        for handler in handlers {
+            handler(URLError(.cancelled))
+        }
     }
 
     private func receiveNext() {
@@ -179,9 +216,10 @@ public actor RelayService {
     /// The WebSocket stream for this relay
     private var stream: SocketStream?
 
-    /// True while a `connect()` handshake is in flight, so concurrent callers
-    /// coalesce onto the one dial instead of racing a second socket.
-    private var isConnecting = false
+    /// The socket whose handshake is under way. Concurrent callers of
+    /// ``connect()`` coalesce onto it instead of racing a second one, and
+    /// ``disconnect()`` ends it.
+    private var dialingStream: SocketStream?
 
     /// Handle to the listener Task, tracked so `disconnect()` can cancel it
     /// instead of letting it leak for the process lifetime.
@@ -339,13 +377,14 @@ public actor RelayService {
     /// the in-flight handshake.
     ///
     /// - Throws: RelayServiceError if the connection cannot be established
-    ///   within the configured `connectTimeout`.
+    ///   within the configured `connectTimeout`, or ``disconnect()`` is
+    ///   called before it is.
     public func connect() async throws {
         guard !isConnected else { return }
 
         // Another caller is mid-handshake: wait for that dial to resolve
         // rather than racing a second socket for the same relay.
-        if isConnecting {
+        if dialingStream != nil {
             try await waitForInFlightConnect()
             return
         }
@@ -355,11 +394,9 @@ public actor RelayService {
             throw RelayServiceError.invalidURL(url)
         }
 
-        isConnecting = true
-        defer { isConnecting = false }
-
         let task = URLSession.shared.webSocketTask(with: wsURL)
         let socketStream = SocketStream(task: task)
+        dialingStream = socketStream
 
         // Confirm the handshake with a ping round-trip. Without this the
         // socket "connects" optimistically and callers (like RelayPool's
@@ -368,9 +405,19 @@ public actor RelayService {
         do {
             try await Self.awaitPong(from: socketStream, timeout: connectTimeout)
         } catch {
+            if dialingStream === socketStream {
+                dialingStream = nil
+            }
             try? await socketStream.cancel()
             throw error
         }
+
+        // `disconnect()` can have come just as the relay picked up. The
+        // socket is closed then, and another may be mid-handshake already.
+        guard dialingStream === socketStream else {
+            throw RelayServiceError.notConnected
+        }
+        dialingStream = nil
 
         // Every connection delivers on its own stream. The previous one was
         // finished and its continuation cleared when that connection ended
@@ -396,7 +443,8 @@ public actor RelayService {
 
     /// Waits for an in-flight `connect()` on this service to resolve, then
     /// mirrors its outcome: returns if it produced a live connection, throws
-    /// otherwise. Polling keeps this reentrancy-safe on the actor.
+    /// otherwise, or once the caller is cancelled. Polling keeps this
+    /// reentrancy-safe on the actor.
     private func waitForInFlightConnect() async throws {
         let clock = ContinuousClock()
         let start = clock.now
@@ -404,10 +452,10 @@ public actor RelayService {
 
         while clock.now - start < deadline {
             if isConnected { return }
-            if !isConnecting {
+            if dialingStream == nil {
                 throw RelayServiceError.notConnected
             }
-            try? await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(50))
         }
         throw RelayServiceError.connectionFailed(RelayError.timeout)
     }
@@ -483,8 +531,12 @@ public actor RelayService {
     /// A keepalive ping failed: the connection is dead even if the OS hasn't
     /// noticed yet. Cancel the socket so the listener loop finishes the
     /// message stream — consumers observe the termination and reconnect.
+    ///
+    /// A ping also fails when its connection is ended from here, which
+    /// cancels the keepalive. The socket there is by now, if there is one,
+    /// is then a later connection's.
     private func keepaliveDidFail() async {
-        guard let stream else { return }
+        guard !Task.isCancelled, let stream else { return }
         relayLogger.warning("Keepalive ping failed for \(url) — tearing down connection")
         try? await stream.cancel()
     }
@@ -492,7 +544,9 @@ public actor RelayService {
     /// Disconnects from the relay.
     ///
     /// The current ``messages`` stream finishes; a later ``connect()``
-    /// delivers on a new one.
+    /// delivers on a new one. A handshake that is still under way is ended
+    /// as well: the relay may take seconds to answer it, and a `connect()`
+    /// that follows is to have one of its own.
     public func disconnect() async {
         listenerTask?.cancel()
         listenerTask = nil
@@ -500,9 +554,12 @@ public actor RelayService {
         // Reset state before the suspension below. The actor is reentrant, so
         // a `connect()` can run while the socket is closing; it has to find a
         // cleanly disconnected service, not one that is half torn down.
-        let socket = stream
+        let sockets = [stream, dialingStream].compactMap(\.self)
+        dialingStream = nil
         endConnection()
-        try? await socket?.cancel()
+        for socket in sockets {
+            try? await socket.cancel()
+        }
     }
 
     /// Clears everything that belongs to the current connection.

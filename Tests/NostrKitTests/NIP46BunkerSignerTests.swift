@@ -563,6 +563,48 @@ struct NIP46BunkerSignerTests {
         #expect(signResponse?.result != nil)
     }
 
+    @Test("a client linked without being granted anything is asked about, and what it wanted is kept")
+    func nostrconnectWithoutGranting() async throws {
+        let harness = try await makeHarness()
+        let clientKeyPair = try KeyPair.generate()
+        let uri = NIP46.NostrConnectURI(
+            clientPubkey: clientKeyPair.publicKey,
+            relays: ["wss://bus.test"],
+            secret: "s3cr3t",
+            permissions: "sign_event:1,nip44_encrypt"
+        )
+
+        let session = try await harness.signer.connect(toClient: uri.toString(), grantingRequestedPermissions: false)
+        #expect(session.grantedPermissions.isEmpty)
+        #expect(session.requestedPermissions == ["sign_event:1", "nip44_encrypt"])
+
+        // Nothing is signed unasked.
+        let client = TestNIP46Client(existing: clientKeyPair, bus: harness.bus, signerPubkey: harness.signerPubkey)
+        let request = try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "ask first", tags: []))
+        #expect(try await client.request(request, timeout: 0.75) == nil)
+        #expect(await harness.signer.pendingApprovalRequests().count == 1)
+
+        // Granted later, from what was kept.
+        await harness.signer.setGrantedPermissions(session.requestedPermissions, forClient: session.clientPubkey)
+        let next = try NIP46.signEventRequest(event: NIP46.UnsignedEvent(kind: 1, content: "no need to ask", tags: []))
+        #expect(try await client.request(next)?.result != nil)
+    }
+
+    @Test("linking a client again without granting takes back what it had been granted")
+    func nostrconnectWithoutGrantingTakesBack() async throws {
+        let harness = try await makeHarness()
+        let clientPubkey = try KeyPair.generate().publicKey
+        let first = NIP46.NostrConnectURI(clientPubkey: clientPubkey, relays: ["wss://bus.test"], secret: "one", permissions: "sign_event:1")
+        try await harness.signer.connect(toClient: first.toString())
+
+        let second = NIP46.NostrConnectURI(clientPubkey: clientPubkey, relays: ["wss://bus.test"], secret: "two", permissions: "nip44_encrypt")
+        try await harness.signer.connect(toClient: second.toString(), grantingRequestedPermissions: false)
+
+        let session = try #require(await harness.signer.activeSessions().first)
+        #expect(session.grantedPermissions.isEmpty)
+        #expect(session.requestedPermissions == ["nip44_encrypt"])
+    }
+
     @Test("connect(toClient:) rejects malformed URIs")
     func nostrconnectRejectsMalformed() async throws {
         let harness = try await makeHarness()

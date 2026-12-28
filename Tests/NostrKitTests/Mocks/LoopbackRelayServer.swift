@@ -24,6 +24,9 @@ final class LoopbackRelayServer: Sendable {
         var acceptedCount = 0
         var requestResponder: (@Sendable (_ subscriptionID: String, _ request: String) -> [String])?
         var acceptsEvents = false
+        /// Connections that wait for their handshake, while handshakes are
+        /// held; `nil` when they are not.
+        var held: [NWConnection]?
     }
 
     private let state = Mutex(State())
@@ -94,12 +97,34 @@ final class LoopbackRelayServer: Sendable {
     func stop() {
         listener.cancel()
         dropConnections()
-        for connection in state.withLock({ $0.unanswered }) {
+        for connection in state.withLock({ $0.unanswered + ($0.held ?? []) }) {
             connection.cancel()
         }
     }
 
     // MARK: - Scripting
+
+    /// Leaves clients waiting for their handshake until
+    /// ``releaseHandshakes()``, the way a relay far away or under load does.
+    func holdHandshakes() {
+        state.withLock { $0.held = [] }
+    }
+
+    /// Goes on with the handshakes that were held, and holds no more.
+    func releaseHandshakes() {
+        let held = state.withLock { state in
+            defer { state.held = nil }
+            return state.held ?? []
+        }
+        for connection in held {
+            connection.start(queue: queue)
+        }
+    }
+
+    /// How many clients are waiting for their handshake.
+    var heldHandshakeCount: Int {
+        state.withLock { $0.held?.count ?? 0 }
+    }
 
     /// Sends a text frame to the most recently connected client.
     func send(_ text: String) {
@@ -207,7 +232,14 @@ final class LoopbackRelayServer: Sendable {
                 break
             }
         }
-        connection.start(queue: queue)
+
+        let isHeld = state.withLock { state in
+            state.held?.append(connection)
+            return state.held != nil
+        }
+        if !isHeld {
+            connection.start(queue: queue)
+        }
     }
 
     private func receive(on connection: NWConnection) {
